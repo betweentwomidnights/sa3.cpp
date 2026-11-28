@@ -176,7 +176,25 @@ monolithic because its internal block structure is already chunked.
 
 lora `name` resolves to `<adapters-dir>/lora-<name>-*.gguf`; a full `"path"` also works. Set
 `keep_models: true` to keep the model resident between requests (lower latency, more VRAM); the server
-reloads a clean DiT only when a request's adapter set changes, so strengths can vary per request either way.
+accounts for changes in adapter paths, strengths, and filters when reusing the DiT.
+
+## Per-adapter layer filters
+
+Set `layer_filter` on any DiT entry in `loras` or `lora_lanes[].loras`. It excludes that adapter
+from layers matching any comma-separated substring. Matches are case-insensitive and can use
+SA3.cpp stems such as `dit.3.cross.q` or upstream module names such as
+`transformer.layers.3.cross_attn.to_q`. Bracket ranges such as `[0-3]` expand inclusively in
+either direction. Omit the field or pass `""` to keep every layer. The string is limited to
+4096 bytes and 4096 expanded patterns. Filter values must be strings. An interior whitespace-only
+token in a comma-separated filter matches every layer.
+
+```json
+{"loras": [{"name": "kev", "strength": 0.7, "layer_filter": "layers.[0-3].cross_attn,to_global_embed"}]}
+```
+
+Layer filters apply inside the DiT. The separate `seconds_total` conditioner uses the request's
+adapter strengths as usual. Encoder and decoder adapters reject filters with exclusion patterns.
+`GET /health` and `sa3-server --control-info` advertise `capabilities.lora_layer_filter`.
 
 ## LoRA automation lanes (`lora_lanes`, `lora_envelope`)
 

@@ -1281,8 +1281,8 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
             if (yyjson_is_num(v)) *slots[k] = (float)yyjson_get_num(v);
     }
 
-    // [{name|path, strength}, ...] -> resolved (gguf path, strength)
-    auto parse_loras = [&](yyjson_val* arr, std::vector<std::pair<std::string, float>>& out) {
+    // Shared and lane adapters use the same request fields.
+    auto parse_loras = [&](yyjson_val* arr, std::vector<sa3::LoraSpec>& out) {
         if (!arr || !yyjson_is_arr(arr)) return;
         yyjson_val* it; yyjson_arr_iter ai; yyjson_arr_iter_init(arr, &ai);
         while (perr.empty() && (it = yyjson_arr_iter_next(&ai))) {
@@ -1291,10 +1291,20 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
             std::string name = nv && yyjson_is_str(nv) ? yyjson_get_str(nv) : "";
             float strength = 1.0f;
             if (!parse_json_float(yyjson_obj_get(it, "strength"), strength, "lora strength")) break;
+            std::vector<std::string> excluded_layers;
+            if (yyjson_val* filter = yyjson_obj_get(it, "layer_filter")) {
+                if (!yyjson_is_str(filter)) { perr = "LoRA layer_filter must be text"; break; }
+                try {
+                    excluded_layers = sa3::compile_lora_filter({yyjson_get_str(filter), yyjson_get_len(filter)});
+                } catch (const std::invalid_argument& e) {
+                    perr = e.what();
+                    break;
+                }
+            }
             if (name.empty()) continue;
             std::string p = resolve_lora_path(adir, name);
             if (p.empty()) { perr = "unknown lora '" + name + "'"; break; }
-            out.push_back({p, strength});
+            out.push_back({std::move(p), strength, std::move(excluded_layers)});
         }
     };
     // [[sec, amount], ...] or [{t, amount}, ...] -> breakpoints

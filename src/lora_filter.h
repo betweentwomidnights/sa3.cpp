@@ -3,7 +3,6 @@
 // (stable_audio_3/models/lora/utils.py filter_lora_layers; ranges as in lora/model.py _expand).
 // Patterns match sa3.cpp's names (dit.3.cross.q) and the original module names relative to
 // DiffusionTransformer (transformer.layers.3.cross_attn.to_q), which is what upstream filters on.
-// Not wired into the samplers yet.
 #pragma once
 #include <algorithm>
 #include <cctype>

@@ -13,6 +13,7 @@
 #include "wav.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,16 @@ static bool parse_envelope(const std::string& spec, std::vector<std::pair<float,
     return true;
 }
 
+static bool parse_layer_filter(sa3::LoraSpec& adapter, const char* filter, const char* flag) {
+    try {
+        adapter.excluded_layers = sa3::compile_lora_filter(filter);
+        return true;
+    } catch (const std::invalid_argument& e) {
+        fprintf(stderr, "%s: %s\n", flag, e.what());
+        return false;
+    }
+}
+
 int main(int argc, char** argv) {
     sa3::load_dotenv();   // ./.env -> SA3_* defaults (real env wins); must precede every getenv below
     const bool prof = sa3::profile_enabled();
@@ -61,7 +72,7 @@ int main(int argc, char** argv) {
     const char* init_p = nullptr;            // audio2audio / inpaint: source WAV (encoded to z_init)
     float init_noise_level = 0.85f;          // sigma_max for audio2audio (1.0 == text2music)
     float inpaint_start = -1.0f, inpaint_end = -1.0f;   // inpaint: regenerate this [start,end] sec region
-    std::vector<std::pair<std::string,float>> lora_specs;   // (gguf, strength) applied in flag order
+    std::vector<sa3::LoraSpec> lora_specs;   // applied in flag order
     bool keep_models = false;        // --keep-models: don't free TE/DIT early (keep all resident)
     int encode_chunk_size = 0, encode_overlap = 32;     // outer SAME-L encode tiling; 0 = monolithic
     int decode_chunk_size = 0, decode_overlap = 32;     // outer SAME-L decode tiling; 0 = monolithic
@@ -129,11 +140,34 @@ int main(int argc, char** argv) {
             const std::string flag = argv[i], val = argv[++i];
             if (flag == "--lane-envelope") { if (!parse_envelope(val, lanes.back().envelope, "--lane-envelope")) return 1; }
             else if (flag == "--lane-prompt") lanes.back().prompt = val;
-            else for (auto& ls : lanes.back().loras) ls.second = (float)atof(val.c_str());
+            else for (auto& ls : lanes.back().loras) ls.strength = (float)atof(val.c_str());
+        }
+        else if (!strcmp(argv[i], "--lane-layer-filter")) {
+            if (lanes.empty() || argc - i < 3) {
+                fprintf(stderr, "--lane-layer-filter INDEX PATTERNS must follow a --lane\n");
+                return 1;
+            }
+            const char* index = argv[++i];
+            const char* end = index + strlen(index);
+            size_t number = 0;
+            const auto parsed = std::from_chars(index, end, number);
+            auto& adapters = lanes.back().loras;
+            if (parsed.ec != std::errc{} || parsed.ptr != end || number == 0 || number > adapters.size()) {
+                fprintf(stderr, "--lane-layer-filter INDEX must name a 1-based adapter in the preceding lane\n");
+                return 1;
+            }
+            if (!parse_layer_filter(adapters[number - 1], argv[++i], "--lane-layer-filter")) return 1;
         }
         else if (!strcmp(argv[i], "--lora-strength") && i+1 < argc) {   // sets the most recent --lora
             if (lora_specs.empty()) { fprintf(stderr, "--lora-strength must follow a --lora\n"); return 1; }
-            lora_specs.back().second = (float)atof(argv[++i]);
+            lora_specs.back().strength = (float)atof(argv[++i]);
+        }
+        else if (!strcmp(argv[i], "--lora-layer-filter")) {
+            if (lora_specs.empty() || i + 1 >= argc) {
+                fprintf(stderr, "--lora-layer-filter PATTERNS must follow a --lora\n");
+                return 1;
+            }
+            if (!parse_layer_filter(lora_specs.back(), argv[++i], "--lora-layer-filter")) return 1;
         }
         else if (!strcmp(argv[i], "--dist-shift") && i+1 < argc) {   // selects type + its default params
             dist_shift = argv[++i];
@@ -236,19 +270,19 @@ int main(int argc, char** argv) {
     // --lora <name|path>: a bare name resolves to <adapters-dir>/lora-<name>-*.gguf (adapters can live
     // anywhere via SA3_ADAPTERS_DIR/--adapters-dir; defaults to the models dir). A real path is used as-is.
     const char* adir = adapters_dir ? adapters_dir : models_dir;
-    std::vector<std::pair<std::string,float>*> to_resolve;
+    std::vector<sa3::LoraSpec*> to_resolve;
     for (auto& spec : lora_specs) to_resolve.push_back(&spec);
     for (auto& ln : lanes) for (auto& spec : ln.loras) to_resolve.push_back(&spec);
     for (auto* specp : to_resolve) {
         auto& spec = *specp;
-        if (std::filesystem::exists(spec.first)) continue;
-        std::string p = sa3::resolve_lora_file(adir, spec.first);
+        if (std::filesystem::exists(sa3::utf8_path(spec.path))) continue;
+        std::string p = sa3::resolve_lora_file(adir, spec.path);
         if (p.empty()) {
             fprintf(stderr, "[sa3] --lora %s: not a file and no lora-%s-*.gguf in %s/\n",
-                    spec.first.c_str(), spec.first.c_str(), adir);
+                    spec.path.c_str(), spec.path.c_str(), adir);
             exit(1);
         }
-        spec.first = std::move(p);
+        spec.path = std::move(p);
     }
 
     const bool inpaint = (inpaint_start >= 0.0f || inpaint_end >= 0.0f);   // inpaint mode (needs --init source)
@@ -257,8 +291,10 @@ int main(int argc, char** argv) {
                         "                     [--t5-encoding ENC  text encoder precision; default auto, prefers F16]\n"
                         "                     [--ae-encoding ENC  autoencoder precision; default auto, prefers F32]\n"
                         "                     | --tok <f> --t5 <f> --cond <f> --dit <f> --same <f>)\n"
-                        "                     --prompt \"...\" [--lora NAME|PATH [--lora-strength S]]... [--lora-envelope SEC:AMT,SEC:AMT... [--lora-envelope-mode velocity|layer]]\n"
-                        "                     [--lane NAME[+NAME...] --lane-envelope SEC:AMT,... [--lane-strength S] [--lane-prompt \"...\"]]... [--lane-isolation B [--lane-isolation-until SIGMA]] [--lane-average-until SIGMA] [--duration SEC | --frames N] [--steps N] [--threads N] [--seed S] [--rng mt19937|torch-cuda [--rng-cuda-blocks N]]\n"
+                        "                     --prompt \"...\" [--lora NAME|PATH [--lora-strength S] [--lora-layer-filter PATTERNS]]...\n"
+                        "                     [--lora-envelope SEC:AMT,SEC:AMT... [--lora-envelope-mode velocity|layer]]\n"
+                        "                     [--lane NAME[+NAME...] --lane-envelope SEC:AMT,... [--lane-strength S] [--lane-prompt \"...\"] [--lane-layer-filter INDEX PATTERNS]...]...\n"
+                        "                     [--lane-isolation B [--lane-isolation-until SIGMA]] [--lane-average-until SIGMA] [--duration SEC | --frames N] [--steps N] [--threads N] [--seed S] [--rng mt19937|torch-cuda [--rng-cuda-blocks N]]\n"
                         "                     [--dist-shift LogSNR|Flux|Full|None [--dist-shift-params p1,p2,p3,p4]] [--legacy-schedule] [--duration-padding SEC]\n"
                         "                     [--cfg-scale S [--negative-prompt \"...\"] [--cfg-rescale R] [--cfg-interval min,max] [--apg-scale A] [--cfg-norm-threshold T]] [--out song.wav]\n"
                         "                     continuation splice (with --init + --inpaint-start): [--no-splice] [--mask-overlap SEC] [--splice-xfade SEC] [--no-splice-gain-match]\n");
@@ -346,7 +382,7 @@ int main(int argc, char** argv) {
     params.cfg_norm_threshold = cfg_norm_threshold;
     params.cfg_interval_min = cfg_interval_min; params.cfg_interval_max = cfg_interval_max;
     params.keep_models       = keep_models;   // no on_progress -> the pipeline prints the step lines itself
-    for (auto& ls : lora_specs) params.loras.push_back(ls);
+    params.loras = std::move(lora_specs);
     params.lora_envelope = lora_envelope;
     params.lora_envelope_mode = lora_envelope_mode;
     params.lora_lanes = lanes;

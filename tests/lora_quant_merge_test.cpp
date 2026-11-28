@@ -126,6 +126,15 @@ static void run_type(ggml_type type) {
     stack[0].alpha = alpha;
     stack[0].strength = strength;
 
+    auto* weight = base.tensors["w.weight"];
+    std::vector<unsigned char> before(ggml_nbytes(weight)), after(before.size());
+    ggml_backend_tensor_get(weight, before.data(), 0, before.size());
+    stack[0].excluded_layers = sa3::compile_lora_filter("w");
+    expect(!sa3::apply_loras(base, stack), "fully filtered merge has no targets");
+    ggml_backend_tensor_get(weight, after.data(), 0, after.size());
+    expect(before == after, "fully filtered merge preserves packed weights byte for byte");
+    stack[0].excluded_layers.clear();
+
     // Printed before the merge, unterminated and flushed: a wrong route does not throw, it
     // aborts inside the backend, so this half-line is what says which type died.
     std::printf("  %-8s ", tname);

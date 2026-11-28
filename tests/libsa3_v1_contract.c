@@ -163,6 +163,27 @@ int main(void) {
           == SA3_STATUS_INVALID_ARGUMENT_V1);
     CHECK(strstr(error.message, "entry 1") != NULL);
     CHECK(strstr(error.message, "strength") != NULL);
+
+    CHECK(api->filtered_adapter_init != NULL);
+    sa3_filtered_adapter_v1 filtered[2];
+    for (size_t i = 0; i < 2; ++i) {
+        memset(&filtered[i], 0xA5, sizeof(filtered[i]));
+        filtered[i].adapter.size = sizeof(filtered[i]);
+        api->filtered_adapter_init(&filtered[i]);
+        CHECK(filtered[i].adapter.size == sizeof(filtered[i]));
+        CHECK(filtered[i].adapter.strength == 1.0f);
+        CHECK(filtered[i].layer_filter == NULL);
+        filtered[i].adapter.path_or_name = "adapter";
+        filtered[i].layer_filter = "[0-4096]";
+    }
+    /* The first entry advertises the old prefix despite the larger stride. Its tail is ignored. */
+    filtered[0].adapter.size = sizeof(sa3_adapter_v1);
+    request.adapters = &filtered[0].adapter;
+    request.adapter_stride = sizeof(filtered[0]);
+    CHECK(api->generate((sa3_context*)(uintptr_t)1, &request, &result, &error)
+          == SA3_STATUS_INVALID_ARGUMENT_V1);
+    CHECK(strstr(error.message, "entry 1") != NULL);
+    CHECK(strstr(error.message, "layer_filter") != NULL);
     request.adapters = NULL;
     request.adapter_count = 0;
     request.adapter_stride = sizeof(sa3_adapter_v1);
@@ -265,6 +286,11 @@ int main(void) {
             CHECK(api->generate(fake, &request, &result, &error) == SA3_STATUS_INVALID_ARGUMENT_V1);
             CHECK(strstr(error.message, "lane entry 1 adapter entry 0") != NULL);
             CHECK(strstr(error.message, "strength") != NULL);
+            padded_lanes[1].lane.adapters = &filtered[1].adapter;
+            padded_lanes[1].lane.adapter_stride = sizeof(filtered[1]);
+            CHECK(api->generate(fake, &request, &result, &error) == SA3_STATUS_INVALID_ARGUMENT_V1);
+            CHECK(strstr(error.message, "lane entry 1 adapter entry 0") != NULL);
+            CHECK(strstr(error.message, "layer_filter") != NULL);
             padded_lanes[1].lane.adapters = NULL;
             padded_lanes[1].lane.adapter_count = 0;
         }

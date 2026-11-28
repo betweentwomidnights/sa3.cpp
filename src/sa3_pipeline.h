@@ -777,7 +777,7 @@ struct GenParams {
 
     // Adapters applied (in order) for THIS request, then reset. Paths are full gguf paths
     // (the CLI/server resolve names -> paths before building GenParams).
-    std::vector<std::pair<std::string, float>> loras;   // (gguf path, strength)
+    std::vector<LoraSpec> loras;
 
     // LoRA strength automation (see sa3::DitEnv). Breakpoints (seconds on the OUTPUT timeline,
     // amount), linear between them and held flat past either end; points that share a time are a
@@ -797,7 +797,7 @@ struct GenParams {
     // strength multiplier exactly as in lora_envelope. A non-empty lora_envelope with no lanes is
     // the one-lane case: every DiT adapter in `loras` moves together on that curve.
     struct LoraLane {
-        std::vector<std::pair<std::string, float>> loras;   // (gguf path, strength), DiT adapters
+        std::vector<LoraSpec> loras;                       // DiT adapters
         std::vector<std::pair<float, float>> envelope;      // (seconds, amount) breakpoints
         std::string prompt;
     };
@@ -923,10 +923,10 @@ inline std::string lora_lanes_error(const GenParams& p) {
         if (ln.envelope.empty()) return "lora lane: needs at least one envelope point";
         if (std::string e = points_error(ln.envelope, "lora lane"); !e.empty()) return e;
         for (auto& ls : ln.loras)
-            if (!std::isfinite(ls.second)) return "lora lane: adapter strengths must be finite";
+            if (!std::isfinite(ls.strength)) return "lora lane: adapter strengths must be finite";
     }
     for (auto& ls : p.loras)
-        if (!std::isfinite(ls.second)) return "lora: adapter strengths must be finite";
+        if (!std::isfinite(ls.strength)) return "lora: adapter strengths must be finite";
     if (p.lora_envelope_mode != "velocity" && p.lora_envelope_mode != "layer")
         return "lora envelope: mode must be 'velocity' or 'layer'";
     if (!std::isfinite(p.lane_isolation) || p.lane_isolation < 0.0f)
@@ -1009,14 +1009,14 @@ private:
     Tokenizer tok_;
     GgufModel TE_, DIT_, AE_;
     std::unique_ptr<GgufModel> CD_;    // per-variant conditioner sidecar, or null => use TE_
-    std::vector<std::pair<std::string,float>> dit_loras_;  // adapters currently applied to the live DiT
+    std::vector<LoraSpec> dit_loras_;           // adapters currently applied to the live DiT
     bool dit_merged_ = false;                  // true => dit_loras_ were baked into DIT_ in place
     std::vector<LoraAdapter> dit_adapters_;    // kept resident for the functional path (graph reads A/B)
     FunctionalLora dit_functional_;            // graph-time adapters; empty unless the functional path is used
     // Automation lanes: one DiT pass each, [0] the base pass (shared adapters only). Kept across
     // resident requests like dit_loras_, keyed on each pass's chain.
     struct DitPass {
-        std::vector<std::pair<std::string,float>> chain;
+        std::vector<LoraSpec> chain;
         std::vector<LoraAdapter> adapters;
         FunctionalLora fl;
         DitPass() = default;
@@ -1142,6 +1142,19 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     const bool do_cfg = (cfg_scale != 1.0f);
     const bool inpaint = (inpaint_start >= 0.0f || inpaint_end >= 0.0f);
     const bool has_init = !params.init_audio.empty();
+    // The GGUF header routes adapters to the DiT or to the autoencoder before either is loaded.
+    std::vector<LoraSpec> dit_loras_want;
+    std::vector<std::pair<std::string, float>> ae_want;
+    for (const auto& ls : params.loras) {
+        if (lora_target_of(ls.path.c_str()) == "dit") {
+            dit_loras_want.push_back(ls);
+        } else {
+            if (!ls.excluded_layers.empty())
+                throw std::runtime_error("layer_filter requires a DiT adapter: " + ls.path);
+            ae_want.push_back({ls.path, ls.strength});
+        }
+    }
+    ae_loras_ = std::move(ae_want);
     if (!std::isfinite(params.conditioning_seconds_total) || params.conditioning_seconds_total < 0.0f ||
         params.conditioning_seconds_total > (double)std::numeric_limits<int>::max() / 44100.0 ||
         !std::isfinite(params.inpaint_padding_sec) || params.inpaint_padding_sec < 0.0f)
@@ -1396,8 +1409,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         // (koan carries a DoRA on it), and that projection is computed here. The request's DiT
         // adapters apply at their strengths; lane adapters stay on the DiT.
         std::vector<std::pair<std::string,float>> dit_files;
-        for (auto& ls : params.loras)
-            if (sa3::lora_target_of(ls.first.c_str()) == "dit") dit_files.push_back(ls);
+        for (const auto& ls : dit_loras_want) dit_files.push_back({ls.path, ls.strength});
         if (sa3::lora_apply_host_from_files(dit_files, "te.secs", sw, sdim, cond_dim))
             printf("lora: seconds_total conditioner adapted\n");
     }
@@ -1465,18 +1477,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                                                        params.legacy_schedule);
 
     // ---------- audio2audio: encode init audio -> latent z_init [latent, T] ----------
-    // ---------- route this request's adapters ----------
-    // One --lora list covers both nets; each file says which it adapts via lora.target, so the
-    // caller keeps one list and cannot aim a file at the wrong net. Read from the header alone,
-    // and done HERE rather than beside the DiT's apply: an encoder adapter has to be in place for
-    // the init encode below, which happens well before the DiT is even loaded.
-    std::vector<std::pair<std::string,float>> dit_loras_want;
-    {
-        std::vector<std::pair<std::string,float>> ae_want;
-        for (auto& ls : params.loras)
-            (sa3::lora_target_of(ls.first.c_str()) == "dit" ? dit_loras_want : ae_want).push_back(ls);
-        ae_loras_ = std::move(ae_want);
-    }
     // ---------- automation lanes ----------
     // A lone lora_envelope is one lane carrying every DiT adapter, with nothing shared.
     std::vector<GenParams::LoraLane> lanes = params.lora_lanes;
@@ -1490,8 +1490,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         float peak = 0.0f;
         for (auto& bp : ln.envelope) peak = std::max(peak, bp.second);
         for (auto& ls : ln.loras)
-            if (sa3::lora_target_of(ls.first.c_str()) != "dit")
-                throw std::runtime_error("lora lane: " + ls.first + " is not a DiT adapter");
+            if (sa3::lora_target_of(ls.path.c_str()) != "dit")
+                throw std::runtime_error("lora lane: " + ls.path + " is not a DiT adapter");
         lane_peak.push_back(peak);
     }
     // Lanes that can never differ from the base pass are dropped up front: an all-zero curve, or
@@ -1510,7 +1510,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     const float env_peak = layer_mode ? lane_peak[0] : 0.0f;
     if (layer_mode) {
         dit_loras_want = lanes[0].loras;
-        for (auto& ls : dit_loras_want) ls.second *= env_peak;
+        for (auto& ls : dit_loras_want) ls.strength *= env_peak;
     }
     const bool use_lanes = !lanes.empty() && !layer_mode;
 
@@ -1746,10 +1746,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     // adapters skip the work; a change pays a reload).
     // Lanes keep every adapter functional in dit_passes_, so the ordinary chain is emptied here
     // and the block below just leaves a clean, unmerged base.
-    std::vector<std::pair<std::string,float>> shared_dit;
+    std::vector<LoraSpec> shared_dit;
     if (use_lanes) shared_dit = std::move(dit_loras_want), dit_loras_want.clear();
     const bool env_needs_functional = use_env && !dit_loras_want.empty();
-    if (dit_loras_ != dit_loras_want || (env_needs_functional && !dit_functional_.active)) {
+    if (dit_loras_ != dit_loras_want || (dit_merged_ && (env_needs_functional || dit_loras_.empty()))) {
         throw_if_cancelled(params.should_cancel);
         if (dit_merged_) {                   // prior request BAKED adapters in -> reload a clean base
             DIT.free();
@@ -1760,7 +1760,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         dit_adapters_.clear();
         dit_loras_.clear();
         if (!dit_loras_want.empty()) {
-            for (auto& ls : dit_loras_want) dit_adapters_.push_back(sa3::load_lora(ls.first.c_str(), ls.second, DIT.backend));
+            for (const auto& ls : dit_loras_want) dit_adapters_.push_back(sa3::load_lora(ls, DIT.backend));
             // A quantized base can only take the functional path: merging would have to read W
             // out and write W_eff back, and neither has a route for k-quant types. On an f16/f32
             // base the merge is still the default (it costs nothing per step); SA3_FUNCTIONAL_LORA
@@ -1772,9 +1772,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             if (want_functional && family_ok) {
                 dit_functional_ = sa3::build_functional_lora(DIT, dit_adapters_, paths_.dit);
             }
-            // a supported set whose strengths are all zero builds no terms: the base weights, with
-            // nothing to merge, rather than a family the functional path cannot take
-            const bool identity = want_functional && family_ok && !dit_functional_.active;
+            // A supported set with no active targets leaves the base untouched.
+            bool identity = want_functional && family_ok && !dit_functional_.active;
             if (identity) dit_adapters_.clear();
             if (!dit_functional_.active && !identity) {
                 if (env_needs_functional)
@@ -1786,14 +1785,15 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                         "lora: a quantized DiT (--encoding q4_k_m/q5_k_m/q8_0) supports the "
                         "'lora' and 'dora-rows' families (including -xs), any number of them; "
                         "'dora-cols'/'bora' must be merged, so use --encoding f16 for this set");
-                sa3::apply_loras(DIT, dit_adapters_);
-                dit_merged_ = true;
+                dit_merged_ = true;  // reload before reuse if the in-place merge fails partway
+                dit_merged_ = sa3::apply_loras(DIT, dit_adapters_);
+                identity = !dit_merged_;
                 dit_adapters_.clear();       // merged into W; nothing to keep resident
             }
             printf("lora: applied %zu DiT adapter(s) [%s]:\n", dit_loras_want.size(),
                    dit_functional_.active ? "functional" : identity ? "identity" : "merged");
             for (size_t i = 0; i < dit_loras_want.size(); i++)
-                printf("  [%zu] %s  strength=%.2f\n", i, dit_loras_want[i].first.c_str(), dit_loras_want[i].second);
+                printf("  [%zu] %s  strength=%.2f\n", i, dit_loras_want[i].path.c_str(), dit_loras_want[i].strength);
         }
         dit_loras_ = dit_loras_want;
         if (params.should_cancel && params.should_cancel())
@@ -1801,9 +1801,13 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     }
     if (use_lanes) {
         // pass 0 = shared adapters alone; pass k = shared + lane k at its peak
-        std::vector<std::vector<std::pair<std::string,float>>> want(1 + lanes.size(), shared_dit);
-        for (size_t k = 0; k < lanes.size(); k++)
-            for (auto& ls : lanes[k].loras) want[k+1].push_back({ls.first, ls.second * lane_peak[k]});
+        std::vector<std::vector<LoraSpec>> want(1 + lanes.size(), shared_dit);
+        for (size_t k = 0; k < lanes.size(); k++) {
+            for (auto ls : lanes[k].loras) {
+                ls.strength *= lane_peak[k];
+                want[k+1].push_back(std::move(ls));
+            }
+        }
         bool same = dit_passes_.size() == want.size();
         for (size_t i = 0; same && i < want.size(); i++) same = dit_passes_[i].chain == want[i];
         if (!same) {
@@ -1815,11 +1819,11 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             try {
                 for (size_t i = 0; i < want.size(); i++) {
                     DitPass& p = fresh[i];
-                    for (auto& ls : want[i]) p.adapters.push_back(sa3::load_lora(ls.first.c_str(), ls.second, DIT.backend));
+                    for (const auto& ls : want[i]) p.adapters.push_back(sa3::load_lora(ls, DIT.backend));
                     if (!p.adapters.empty() && !sa3::functional_lora_ok(p.adapters))
                         throw std::runtime_error("lora lanes: every lane adapter must be a 'lora' or 'dora-rows' "
                                                  "family (the functional path)");
-                    // all-zero strengths build no terms: an identity pass that runs the base weights
+                    // A pass with no active targets runs the base weights.
                     if (!p.adapters.empty()) p.fl = sa3::build_functional_lora(DIT, p.adapters, paths_.dit);
                     p.chain = want[i];
                 }
@@ -1835,7 +1839,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         for (size_t k = 0; k < lanes.size(); k++) {
             printf("  lane %zu: peak %.2f, %zu point(s)%s", k, lane_peak[k], lanes[k].envelope.size(),
                    lanes[k].prompt.empty() ? "" : ", own prompt");
-            for (auto& ls : lanes[k].loras) printf("  %s x%.2f", ls.first.c_str(), ls.second);
+            for (auto& ls : lanes[k].loras) printf("  %s x%.2f", ls.path.c_str(), ls.strength);
             printf("\n");
         }
     } else if (!dit_passes_.empty()) {
