@@ -55,6 +55,8 @@ struct AdapterSpec {
     int rank = 2;
     float alpha = 4.0f, strength = 1.0f;
     bool skip_solo = false;        // leave dit.1.self.out untargeted
+    const char* layer_filter = "";
+    int excluded_target = -1;
 };
 
 int main() {
@@ -125,7 +127,7 @@ int main() {
         for (size_t i = 0; i < specs.size(); i++)
             ad_specs.push_back(make_adapter_specs(specs[i], 7000u + (uint32_t)i * 31u));
 
-        auto load_adapters = [&]() {
+        auto load_adapters = [&](bool reference = false) {
             std::vector<sa3::LoraAdapter> v(specs.size());
             for (size_t i = 0; i < specs.size(); i++) {
                 build_model(v[i].gguf, ad_specs[i]);
@@ -133,14 +135,37 @@ int main() {
                 v[i].rank     = specs[i].rank;
                 v[i].alpha    = specs[i].alpha;
                 v[i].strength = specs[i].strength;
+                if (reference && specs[i].excluded_target >= 0) {
+                    const std::string prefix = kTargets[specs[i].excluded_target].stem + ".";
+                    // The reference physically removes the factors for the known excluded target.
+                    for (const auto& tensor : ad_specs[i])
+                        if (tensor.name.compare(0, prefix.size(), prefix) == 0)
+                            v[i].gguf.tensors.erase(tensor.name);
+                } else {
+                    v[i].excluded_layers = sa3::compile_lora_filter(specs[i].layer_filter);
+                }
             }
             return v;
         };
 
         // reference: sequential in-place merge, the shipped f16/f32 path
         sa3::GgufModel merged;  build_model(merged, base_specs);
-        std::vector<sa3::LoraAdapter> ad_ref = load_adapters();
+        std::vector<sa3::LoraAdapter> ad_ref = load_adapters(true);
         sa3::apply_loras(merged, ad_ref);
+
+        if (std::any_of(specs.begin(), specs.end(), [](const AdapterSpec& s) { return s.excluded_target >= 0; })) {
+            sa3::GgufModel filtered;
+            build_model(filtered, base_specs);
+            auto ad_filtered = load_adapters();
+            sa3::apply_loras(filtered, ad_filtered);
+            for (const auto& t : kTargets) {
+                std::vector<float> expected, actual;
+                const auto name = t.stem + ".weight";
+                sa3::read_to_f32(merged.tensors[name], expected);
+                sa3::read_to_f32(filtered.tensors[name], actual);
+                expect(actual == expected, label + ": merged weights @ " + t.stem);
+            }
+        }
 
         // under test: composed functional adapters over a pristine base
         sa3::GgufModel func;    build_model(func, base_specs);
@@ -221,6 +246,30 @@ int main() {
     run_case("dora-rows-xs + lora",    { doraXs, plain });
     run_case("lora-xs + dora-rows",    { loraXs, dora });
     run_case("dora-rows + dora-rows-xs", { dora, doraXs });
+
+    auto filtered_dora = dora;
+    filtered_dora.layer_filter = "layers.[0-0].self_attn";
+    filtered_dora.excluded_target = 0;
+    run_case("filtered DoRA then LoRA", {filtered_dora, plain});
+    run_case("LoRA then filtered DoRA", {plain, filtered_dora});
+    auto filtered_xs = loraXs;
+    filtered_xs.layer_filter = "dit.1.self";
+    filtered_xs.excluded_target = 2;
+    run_case("filtered LoRA-XS and DoRA", {filtered_xs, dora});
+
+    {
+        sa3::GgufModel base;
+        build_model(base, base_specs);
+        std::vector<sa3::LoraAdapter> adapters(1);
+        build_model(adapters[0].gguf, make_adapter_specs(dora, 42));
+        adapters[0].type = dora.type;
+        adapters[0].rank = dora.rank;
+        adapters[0].alpha = dora.alpha;
+        adapters[0].excluded_layers = sa3::compile_lora_filter("dit.");
+        auto fl = sa3::build_functional_lora(base, adapters);
+        expect(!fl.active && fl.map.empty(), "fully filtered functional adapter is an identity");
+        fl.free();
+    }
 
     // The chain must not commute: swapping two dora adapters has to change the output. Both
     // orders match their own merge reference above, so this only has to prove they differ.

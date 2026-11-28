@@ -12,6 +12,7 @@
 // plain lora:            W_eff = W0 + (alpha/rank)*strength*(B@A).  (additive, commutative)
 #pragma once
 
+#include "lora_filter.h"
 #include "dit.h"          // DitLora / DitLoraParam, for the functional (unmerged) path below
 #include "lora_legacy.h"
 #include "ggml.h"
@@ -32,6 +33,16 @@
 
 namespace sa3 {
 
+struct LoraSpec {
+    std::string path;
+    float strength = 1.0f;
+    std::vector<std::string> excluded_layers = {};
+
+    bool operator==(const LoraSpec& other) const {
+        return path == other.path && strength == other.strength && excluded_layers == other.excluded_layers;
+    }
+};
+
 struct LoraAdapter {
     GgufModel   gguf;
     std::string type;       // "lora" | "dora-rows" | ...
@@ -43,7 +54,12 @@ struct LoraAdapter {
     int         rank = 0;
     float       alpha = 0.0f;
     float       strength = 1.0f;
+    std::vector<std::string> excluded_layers;
 };
+
+inline bool lora_active_on(const LoraAdapter& a, const std::string& stem) {
+    return a.strength != 0.0f && !lora_layer_excluded(stem, a.excluded_layers);
+}
 
 // True if this adapter belongs on the autoencoder rather than the DiT.
 inline bool lora_targets_autoencoder(const LoraAdapter& a) {
@@ -140,6 +156,12 @@ inline LoraAdapter load_lora(const char* path, float strength = 1.0f, ggml_backe
     return a;
 }
 
+inline LoraAdapter load_lora(const LoraSpec& spec, ggml_backend_t backend) {
+    LoraAdapter adapter = load_lora(spec.path.c_str(), spec.strength, backend);
+    adapter.excluded_layers = spec.excluded_layers;
+    return adapter;
+}
+
 // Read any tensor (F32, F16, or a quantized type) into an F32 host buffer.
 inline void read_to_f32(ggml_tensor* t, std::vector<float>& dst) {
     const int64_t n = ggml_nelements(t);
@@ -212,17 +234,6 @@ inline void write_from_f32(ggml_tensor* t, const std::vector<float>& src) {
     }
 }
 
-// W_eff storage: own a context + persistent backend buffer holding the override tensors.
-struct LoraStack {
-    ggml_context*         ctx = nullptr;
-    ggml_backend_buffer_t buf = nullptr;
-    void free() {
-        if (buf) ggml_backend_buffer_free(buf);
-        if (ctx) ggml_free(ctx);
-        ctx = nullptr; buf = nullptr;
-    }
-};
-
 // GPU/graph path handles additive lora + dora-rows (covers our DoRA adapters). The
 // column-norm / -xs families stay on the host fallback (rare; no trained test adapters).
 inline bool lora_graph_ok(const std::vector<LoraAdapter>& adapters) {
@@ -251,8 +262,8 @@ inline bool lora_base_needs_host(const GgufModel& base, const std::vector<std::s
 // W_eff is written back IN-PLACE over the base weight (cast(W0) reads it once up front, the final
 // ggml_cpy writes it last — no aliasing), so there's no second copy of the model in VRAM. Adapters
 // must already be loaded on base.backend (load_lora(..., base.backend)).
-inline LoraStack apply_loras_graph(GgufModel& base, std::vector<LoraAdapter>& adapters,
-                                   const std::vector<std::string>& targets) {
+inline void apply_loras_graph(GgufModel& base, std::vector<LoraAdapter>& adapters,
+                              const std::vector<std::string>& targets) {
     // The merge graph grows with each active adapter on each weight. A fixed
     // 20 nodes per target only covered two DoRAs; three overflowed on real
     // models, even though small fixtures fit inside the extra 64 nodes.
@@ -262,7 +273,7 @@ inline LoraStack apply_loras_graph(GgufModel& base, std::vector<LoraAdapter>& ad
     for (const auto& wname : targets) {
         const std::string stem = wname.substr(0, wname.size()-7);
         for (const auto& a : adapters) {
-            if (!a.gguf.has(stem + ".lora_A") || a.strength == 0.0f) continue;
+            if (!a.gguf.has(stem + ".lora_A") || !lora_active_on(a, stem)) continue;
             nn += a.type == "dora-rows" ? 12 : 8;
         }
     }
@@ -275,7 +286,7 @@ inline LoraStack apply_loras_graph(GgufModel& base, std::vector<LoraAdapter>& ad
         const int64_t in = W0->ne[0], out = W0->ne[1];
         ggml_tensor* Wc = ggml_cast(ctx, W0, GGML_TYPE_F32);                          // running weight [in,out] (f32 copy)
         for (auto& a : adapters) {
-            if (!a.gguf.has(stem + ".lora_A") || a.strength == 0.0f) continue;
+            if (!a.gguf.has(stem + ".lora_A") || !lora_active_on(a, stem)) continue;
             ggml_tensor* A = a.gguf.get(stem+".lora_A");                              // [in, rank]
             ggml_tensor* B = a.gguf.get(stem+".lora_B");                              // [rank, out]
             ggml_tensor* delta = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, A)), B); // [in,out]
@@ -294,7 +305,6 @@ inline LoraStack apply_loras_graph(GgufModel& base, std::vector<LoraAdapter>& ad
     ggml_gallocr_alloc_graph(alloc, gf);
     ggml_backend_graph_compute(base.backend, gf);
     ggml_gallocr_free(alloc); ggml_free(ctx);
-    return LoraStack{};   // weights modified in place; nothing to keep
 }
 
 // One adapter in a host-side chain: its family and scale, and a reader for its factors that
@@ -304,6 +314,7 @@ struct LoraHostTerm {
     int   rank = 0;
     float alpha = 0.0f, strength = 1.0f;
     std::function<bool(const std::string& name, std::vector<float>& dst)> read;
+    const std::vector<std::string>* excluded_layers = nullptr;
 };
 
 // W_eff of one target on the host, in place: w is row-major w[o*in+i] and each term composes
@@ -317,7 +328,8 @@ inline void lora_chain_host(std::vector<float>& w, int in, int out, const std::s
         if (!a.read(n, dst)) throw std::runtime_error("[lora] missing tensor: " + n);
     };
     for (const LoraHostTerm& a : terms) {
-        if (a.strength == 0.0f) continue;                                 // identity
+        if (a.strength == 0.0f || (a.excluded_layers && lora_layer_excluded(stem, *a.excluded_layers)))
+            continue;
         const bool xs = a.read(stem + ".M_xs", M);
         if (!xs && !a.read(stem + ".lora_A", A)) continue;                // not targeted
         const float sc = (a.alpha / a.rank) * a.strength;
@@ -384,13 +396,13 @@ inline std::vector<LoraHostTerm> lora_host_terms(std::vector<LoraAdapter>& adapt
                              if (!a.gguf.has(n)) return false;
                              read_to_f32(a.gguf.get(n), dst);
                              return true;
-                         }});
+                         }, &a.excluded_layers});
     return terms;
 }
 
 // Host fallback: compute W_eff per target with plain loops (all 8 adapter families), in place.
-inline LoraStack apply_loras_host(GgufModel& base, std::vector<LoraAdapter>& adapters,
-                                  const std::vector<std::string>& targets) {
+inline void apply_loras_host(GgufModel& base, std::vector<LoraAdapter>& adapters,
+                             const std::vector<std::string>& targets) {
     const std::vector<LoraHostTerm> terms = lora_host_terms(adapters);
     std::vector<float> w;
     for (const std::string& wname : targets) {
@@ -400,7 +412,6 @@ inline LoraStack apply_loras_host(GgufModel& base, std::vector<LoraAdapter>& ada
         lora_chain_host(w, (int)W0->ne[0], (int)W0->ne[1], stem, terms);
         write_from_f32(W0, w);                                               // write W_eff back over W0 (in place)
     }
-    return LoraStack{};
 }
 
 // Adapt a weight that lives outside the adapters' own base gguf -- the seconds_total
@@ -493,28 +504,32 @@ inline bool lora_target_shape_ok(const LoraAdapter& a, const std::string& stem, 
 }
 
 // Apply `adapters` (in order) to `base`, updating every targeted weight in place. Dispatches to
-// the GPU/graph path for additive+dora-rows, else the host fallback.
-inline LoraStack apply_loras(GgufModel& base, std::vector<LoraAdapter>& adapters) {
+// the GPU/graph path for additive+dora-rows, else the host fallback. Returns true if weights changed.
+inline bool apply_loras(GgufModel& base, std::vector<LoraAdapter>& adapters) {
     std::vector<std::string> targets;
     for (auto& kv : base.tensors) {
         const std::string& wname = kv.first;
         if (wname.size() < 7 || wname.compare(wname.size()-7, 7, ".weight") != 0) continue;
         std::string stem = wname.substr(0, wname.size()-7);
+        bool targeted = false;
         for (auto& a : adapters) {
             if (!a.gguf.has(stem + ".lora_A") && !a.gguf.has(stem + ".M_xs")) continue;
+            if (!lora_active_on(a, stem)) continue;
             std::string why;
             if (!lora_target_shape_ok(a, stem, kv.second, why))
                 throw std::runtime_error(
                     "[lora] adapter does not fit this base -- " + why +
                     ". SAME-L and SAME-S share tensor names, so an adapter for the other "
                     "variant matches by name and would silently corrupt these weights.");
-            targets.push_back(wname);
-            break;
+            targeted = true;
         }
+        if (targeted) targets.push_back(wname);
     }
+    if (targets.empty()) return false;
     const bool host = !lora_graph_ok(adapters) || lora_base_needs_host(base, targets);
-    return host ? apply_loras_host(base, adapters, targets)
-                : apply_loras_graph(base, adapters, targets);
+    if (host) apply_loras_host(base, adapters, targets);
+    else apply_loras_graph(base, adapters, targets);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -688,13 +703,13 @@ inline FunctionalLora build_functional_lora(GgufModel& base, std::vector<LoraAda
             e.xs   = functional_lora_is_xs(a.type);
             e.dora = a.type == "dora-rows" || a.type == "dora-rows-xs";
             if (!a.gguf.has(stem + (e.xs ? ".M_xs" : ".lora_A"))) continue;  // not targeted
+            if (!lora_active_on(a, stem)) continue;
             // the rest of what the build reads, checked before anything below is allocated
             for (const char* suf : {".lora_B", ".U", ".V", ".magnitude"}) {
                 const bool needed = std::strcmp(suf, ".magnitude") == 0 ? e.dora
                                   : std::strcmp(suf, ".lora_B") == 0 ? !e.xs : e.xs;
                 if (needed && !a.gguf.has(stem + suf)) throw gguf_error("missing tensor: " + stem + suf);
             }
-            if (a.strength == 0.0f) continue;                                // identity, as in the merge path
             e.scale = (a.alpha / a.rank) * a.strength;
             pl.chain.push_back(e);
             pl.any_dora = pl.any_dora || e.dora;

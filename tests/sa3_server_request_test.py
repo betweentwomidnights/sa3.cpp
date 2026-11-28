@@ -59,6 +59,7 @@ def main():
                 text=True, timeout=10))
             assert health["capabilities"] == offline["capabilities"]
             assert health["capabilities"]["model_lifecycle"] is True
+            assert health["capabilities"]["lora_layer_filter"] is True
             assert health["loaded"] is False and health["loading"] is False and health["error"] is None
             status, ready = request(port, "/ready")
             assert status == 503 and ready["ready"] is False and ready["error"] is None
@@ -102,6 +103,12 @@ def main():
                     ({"lora_lanes": [{"envelope": [[t, 1] for t in range(257)]}]}, "at most 256"),
                     ({"lora_envelope": [[0, 1e100]]}, "finite number"),
                     ({"loras": [{"name": "x", "strength": 1e100}]}, "finite number"),
+                    ({"loras": [{"name": "x", "layer_filter": None}]}, "layer_filter must be text"),
+                    ({"loras": [{"name": "x", "layer_filter": "[0-4096]"}]}, "4096 patterns"),
+                    ({"lora_lanes": [{"loras": [{"name": "x", "layer_filter": []}],
+                                      "envelope": [[0, 1]]}]}, "layer_filter must be text"),
+                    ({"lora_lanes": [{"loras": [{"name": "x", "layer_filter": "[0-100][0-100]"}],
+                                      "envelope": [[0, 1]]}]}, "4096 patterns"),
                     ({"lane_isolation": "inf"}, "finite number"),
                     ({"lane_isolation": -1}, "lane_isolation"),
                     ({"lane_average_until": "nan"}, "finite number"),

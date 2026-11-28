@@ -64,6 +64,14 @@ adapters; `--lora-strength` sets the strength of the preceding adapter.
 sa3-generate --model medium --lora kev --lora-strength 0.7 --lora keygen --prompt "neo-classical lofi hiphop, 90 BPM, C# minor" --out song.wav
 ```
 
+`--lora-layer-filter PATTERNS` sets exclusions on the preceding `--lora`. For an automation lane,
+`--lane-layer-filter INDEX PATTERNS` selects a 1-based adapter from the preceding `--lane` list.
+Use one flag per adapter you want to filter. [Layer filter syntax](SERVER.md#per-adapter-layer-filters)
+
+```bash
+sa3-generate --model medium --lora kev --lora-layer-filter "layers.[0-3].cross_attn" --lane kev+keygen --lane-envelope 0:0,10:1 --lane-layer-filter 2 "dit.0.self" --out song.wav
+```
+
 These example adapters must already be installed. See the [adapter folder guide](../loras/README.md)
 and [training guide](TRAINING.md) for importing and creating adapters. The
 [automation lanes API](SERVER.md#lora-automation-lanes-lora_lanes-lora_envelope)

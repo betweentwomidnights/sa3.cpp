@@ -96,6 +96,26 @@ empty JSON sidecar means that conversion reads configuration from safetensors me
 `adapter_info` reads an adapter's target from its file, without loading tensors or a model, so a
 frontend can tell which adapters a menu should offer. It takes a path, not a registry name.
 
+For per-adapter DiT exclusions, check `api->filtered_adapter_init` and use an array of
+`sa3_filtered_adapter_v1`. The initializer defaults `layer_filter` to `NULL`, which applies the
+adapter to every layer. The filter text is borrowed through `generate` and follows the
+[server's layer filter syntax](SERVER.md#per-adapter-layer-filters).
+
+```c
+/* After checking api->filtered_adapter_init and initializing request. */
+sa3_filtered_adapter_v1 entry = {0};
+entry.adapter.size = sizeof entry;
+api->filtered_adapter_init(&entry);
+entry.adapter.path_or_name = "kev";
+entry.layer_filter = "layers.[0-3].cross_attn";
+request.adapters = &entry.adapter;
+request.adapter_count = 1;
+request.adapter_stride = sizeof entry;
+```
+
+For a lane, set `lane.adapters`, `lane.adapter_count`, and `lane.adapter_stride` the same way.
+The `request_init` and `lane_init` defaults still use the original `sa3_adapter_v1` stride.
+
 ## Automation lanes
 
 `sa3_request_v1.lanes` draws strength curves over the output timeline. It is the same feature as the

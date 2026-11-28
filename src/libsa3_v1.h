@@ -126,13 +126,20 @@ typedef struct {
     uint32_t reserved;
 } sa3_audio_view_v1;
 
-/* One adapter entry. request.adapter_stride must be sizeof(sa3_adapter_v1),
- * allowing a later ABI revision to append fields without changing array indexing. */
+/* One adapter entry. Use the actual byte stride of the array in the request or lane. */
 typedef struct {
     uint32_t size;
     const char* path_or_name;
     float strength;
 } sa3_adapter_v1;
+
+/* Extended entry. Set adapter.size to sizeof(sa3_filtered_adapter_v1) before calling
+ * filtered_adapter_init. In the request or lane, point adapters to the first entry's
+ * adapter member and set adapter_stride to sizeof(sa3_filtered_adapter_v1). */
+typedef struct {
+    sa3_adapter_v1 adapter;
+    const char* layer_filter; /* DiT only. NULL or empty applies the adapter to all layers. */
+} sa3_filtered_adapter_v1;
 
 #define SA3_MAX_LANES_V1 8u
 #define SA3_MAX_LANE_POINTS_V1 256u
@@ -350,7 +357,10 @@ typedef struct sa3_api_v1 {
                                            sa3_adapter_info_v1* info,
                                            sa3_error_v1* error);
 
-    sa3_reserved_function_v1 reserved[14];
+    /* NULL on runtimes that predate layer filters. */
+    void (SA3_CALL *filtered_adapter_init)(sa3_filtered_adapter_v1* adapter);
+
+    sa3_reserved_function_v1 reserved[13];
 } sa3_api_v1;
 
 /* Frozen V1 prefixes. Where a type is appendable, these expressions must continue to name the
@@ -364,6 +374,9 @@ typedef struct sa3_api_v1 {
     ((uint32_t)(offsetof(sa3_audio_view_v1, reserved) + sizeof(((sa3_audio_view_v1*)0)->reserved)))
 #define SA3_ADAPTER_V1_MIN_SIZE \
     ((uint32_t)(offsetof(sa3_adapter_v1, strength) + sizeof(((sa3_adapter_v1*)0)->strength)))
+#define SA3_FILTERED_ADAPTER_V1_MIN_SIZE \
+    ((uint32_t)(offsetof(sa3_filtered_adapter_v1, layer_filter) + \
+                sizeof(((sa3_filtered_adapter_v1*)0)->layer_filter)))
 #define SA3_LOUDNESS_V1_MIN_SIZE \
     ((uint32_t)(offsetof(sa3_loudness_v1, latent_shift) + sizeof(((sa3_loudness_v1*)0)->latent_shift)))
 #define SA3_CONTINUATION_V1_MIN_SIZE \
