@@ -1,5 +1,8 @@
 # sa3.cpp native runtime release
 
+Experimental Linux core/CUDA/Vulkan packaging and the contained Spark validation
+workflow are documented in [Linux runtime packaging](LINUX_PACKAGING.md).
+
 The Windows release follows the yuey.cpp package contract. Gary4local installs
 the core archive and one backend archive, verifies their SHA-256 hashes, and
 uses its own shared CUDA runtime. Direct users take one standalone archive with
@@ -126,13 +129,13 @@ script, which also changes the name.
 ## macOS universal package
 
 `sa3-<tag>-macos-universal.zip` contains the servers, generation/training tools,
-`libsa3.dylib`, ggml dylibs, licenses, model downloader and prompt pools. It is
-flat at the root. Keep the libraries beside the tools. Apple Silicon uses Metal
-or CPU; Intel uses CPU (AVX2 baseline, macOS 13.3 or newer). Model weights are
+`libsa3.dylib`, ggml dylibs, precompiled Metal libraries, licenses, model
+downloader and prompt pools. Keep these files together. Apple Silicon uses Metal
+or CPU and Intel uses CPU (AVX2 baseline, macOS 13.3 or newer). Model weights are
 separate. `SHA256SUMS-macos` covers this archive without conflicting with the
 Windows checksum asset.
 
-Build on Apple Silicon with Xcode command line tools, CMake and Rosetta:
+Build on Apple Silicon with Xcode, its Metal Toolchain, CMake and Rosetta:
 
 ```sh
 ./ci/package-macos.sh --version v0.2.0 --jobs 3
@@ -141,8 +144,10 @@ Build on Apple Silicon with Xcode command line tools, CMake and Rosetta:
 The script builds each architecture separately, runs CTest (Intel under Rosetta
 on macOS 15+), merges matching binaries with lipo, rewrites bundled library
 imports to `@loader_path`, and checks server startup and the ABI contract from
-outside the package directory. The Metal dylib is arm64 only. Hosted CI checks
-compilation and packaging; real Metal inference must also be tested on a Mac.
+outside the package directory. The arm64 backend loads the precompiled base
+library or the BF16 variant on supported macOS 14+ devices. Builds with an OS 26
+SDK also ship the separate tensor API library. Package checks exercise the
+precompiled loader path. Model inference requires a separate test with weights.
 
 Release builds require Developer ID signing and notarization. Set these
 repository Actions secrets, matching the stems.cpp workflow:
