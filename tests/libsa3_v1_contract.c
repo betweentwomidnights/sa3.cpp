@@ -184,6 +184,27 @@ int main(void) {
           == SA3_STATUS_INVALID_ARGUMENT_V1);
     CHECK(strstr(error.message, "entry 1") != NULL);
     CHECK(strstr(error.message, "layer_filter") != NULL);
+
+    CHECK(api->scheduled_adapter_init != NULL);
+    sa3_scheduled_adapter_v1 scheduled[2];
+    for (size_t i = 0; i < 2; ++i) {
+        memset(&scheduled[i], 0xA5, sizeof(scheduled[i]));
+        scheduled[i].filtered.adapter.size = sizeof(scheduled[i]);
+        api->scheduled_adapter_init(&scheduled[i]);
+        CHECK(scheduled[i].filtered.adapter.size == sizeof(scheduled[i]));
+        CHECK(scheduled[i].filtered.adapter.strength == 1.0f);
+        CHECK(scheduled[i].filtered.layer_filter == NULL);
+        CHECK(scheduled[i].sigma_min == 0.0f && scheduled[i].sigma_max == 1.0f);
+        scheduled[i].filtered.adapter.path_or_name = "adapter";
+        scheduled[i].sigma_min = NAN;
+    }
+    scheduled[0].filtered.adapter.size = sizeof(sa3_filtered_adapter_v1);
+    request.adapters = &scheduled[0].filtered.adapter;
+    request.adapter_stride = sizeof(scheduled[0]);
+    CHECK(api->generate((sa3_context*)(uintptr_t)1, &request, &result, &error)
+          == SA3_STATUS_INVALID_ARGUMENT_V1);
+    CHECK(strstr(error.message, "entry 1") != NULL);
+    CHECK(strstr(error.message, "interval") != NULL);
     request.adapters = NULL;
     request.adapter_count = 0;
     request.adapter_stride = sizeof(sa3_adapter_v1);
@@ -291,8 +312,21 @@ int main(void) {
             CHECK(api->generate(fake, &request, &result, &error) == SA3_STATUS_INVALID_ARGUMENT_V1);
             CHECK(strstr(error.message, "lane entry 1 adapter entry 0") != NULL);
             CHECK(strstr(error.message, "layer_filter") != NULL);
+            scheduled[1].sigma_min = 0.5f;
+            padded_lanes[1].lane.adapters = &scheduled[1].filtered.adapter;
+            padded_lanes[1].lane.adapter_stride = sizeof(scheduled[1]);
+            CHECK(api->generate(fake, &request, &result, &error) == SA3_STATUS_INVALID_ARGUMENT_V1);
+            CHECK(strstr(error.message, "without LoRA automation") != NULL);
             padded_lanes[1].lane.adapters = NULL;
             padded_lanes[1].lane.adapter_count = 0;
+            request.adapters = &scheduled[1].filtered.adapter;
+            request.adapter_count = 1;
+            request.adapter_stride = sizeof(scheduled[1]);
+            CHECK(api->generate(fake, &request, &result, &error) == SA3_STATUS_INVALID_ARGUMENT_V1);
+            CHECK(strstr(error.message, "without LoRA automation") != NULL);
+            request.adapters = NULL;
+            request.adapter_count = 0;
+            request.adapter_stride = sizeof(sa3_adapter_v1);
         }
 
         request.lane_isolation = -1.0f;

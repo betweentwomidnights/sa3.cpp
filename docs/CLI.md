@@ -72,6 +72,10 @@ Use one flag per adapter you want to filter. [Layer filter syntax](SERVER.md#per
 sa3-generate --model medium --lora kev --lora-layer-filter "layers.[0-3].cross_attn" --lane kev+keygen --lane-envelope 0:0,10:1 --lane-layer-filter 2 "dit.0.self" --out song.wav
 ```
 
+`--lora-interval MIN,MAX` sets the preceding DiT adapter's inclusive sigma range in `[0, 1]`.
+For example, `--lora kev --lora-interval 0,0.5` applies `kev` during low-noise denoising steps.
+Use non-default ranges on generations without LoRA automation. [Interval details](SERVER.md#per-adapter-denoising-intervals)
+
 These example adapters must already be installed. See the [adapter folder guide](../loras/README.md)
 and [training guide](TRAINING.md) for importing and creating adapters. The
 [automation lanes API](SERVER.md#lora-automation-lanes-lora_lanes-lora_envelope)

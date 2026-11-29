@@ -31,6 +31,8 @@ def main():
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="sa3-http-contract-") as directory:
+        adapter = Path(directory) / "adapter.gguf"
+        adapter.touch()
         env = os.environ.copy()
         # Model lookup must not inherit a developer's real model paths or .env.
         env["SA3_DEVICE"] = "cpu"
@@ -60,6 +62,7 @@ def main():
             assert health["capabilities"] == offline["capabilities"]
             assert health["capabilities"]["model_lifecycle"] is True
             assert health["capabilities"]["lora_layer_filter"] is True
+            assert health["capabilities"]["lora_interval"] is True
             assert health["loaded"] is False and health["loading"] is False and health["error"] is None
             status, ready = request(port, "/ready")
             assert status == 503 and ready["ready"] is False and ready["error"] is None
@@ -105,6 +108,15 @@ def main():
                     ({"loras": [{"name": "x", "strength": 1e100}]}, "finite number"),
                     ({"loras": [{"name": "x", "layer_filter": None}]}, "layer_filter must be text"),
                     ({"loras": [{"name": "x", "layer_filter": "[0-4096]"}]}, "4096 patterns"),
+                    ({"loras": [{"name": "x", "interval": None}]}, "array of two numbers"),
+                    ({"loras": [{"name": "x", "interval": ["0", 1]}]}, "array of two numbers"),
+                    ({"loras": [{"name": "x", "interval": [0.7, 0.3]}]}, "0 <= min <= max <= 1"),
+                    ({"loras": [{"name": "x", "interval": [-0.1, 1]}]}, "0 <= min <= max <= 1"),
+                    ({"loras": [{"name": "x", "interval": [0, 1.1]}]}, "0 <= min <= max <= 1"),
+                    ({"loras": [{"path": str(adapter), "interval": [0.5, 1]}],
+                      "lora_envelope": [[0, 1]]}, "without LoRA automation"),
+                    ({"lora_lanes": [{"loras": [{"path": str(adapter), "interval": [0, 0.5]}],
+                                      "envelope": [[0, 1]]}]}, "without LoRA automation"),
                     ({"lora_lanes": [{"loras": [{"name": "x", "layer_filter": []}],
                                       "envelope": [[0, 1]]}]}, "layer_filter must be text"),
                     ({"lora_lanes": [{"loras": [{"name": "x", "layer_filter": "[0-100][0-100]"}],

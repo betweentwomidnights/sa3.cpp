@@ -60,7 +60,7 @@ bool has_v1_size(const T* value, uint32_t minimum_size) {
 
 /// Both tables publish this. Bumped when the exported surface changes, which is now only ever a
 /// V1 table growing -- the legacy entry points it used to sit beside are gone.
-const char* SA3_CALL v1_runtime_version(void) { return "sa3.cpp libsa3 10 (ABI 1)"; }
+const char* SA3_CALL v1_runtime_version(void) { return "sa3.cpp libsa3 11 (ABI 1)"; }
 
 static_assert(SA3_MAX_LANES_V1 == sa3::kMaxLanes, "lane limit must match the pipeline");
 static_assert(SA3_MAX_LANE_POINTS_V1 == sa3::kMaxEnvelopePoints, "lane point limit must match the pipeline");
@@ -152,6 +152,15 @@ void SA3_CALL v1_filtered_adapter_init(sa3_filtered_adapter_v1* adapter) {
     if (!adapter) return;
     v1_adapter_init(&adapter->adapter);
     if (adapter->adapter.size >= SA3_FILTERED_ADAPTER_V1_MIN_SIZE) adapter->layer_filter = nullptr;
+}
+
+void SA3_CALL v1_scheduled_adapter_init(sa3_scheduled_adapter_v1* adapter) {
+    if (!adapter) return;
+    v1_filtered_adapter_init(&adapter->filtered);
+    if (adapter->filtered.adapter.size >= SA3_SCHEDULED_ADAPTER_V1_MIN_SIZE) {
+        adapter->sigma_min = 0.0f;
+        adapter->sigma_max = 1.0f;
+    }
 }
 
 void SA3_CALL v1_lane_init(sa3_lane_v1* lane) {
@@ -591,6 +600,12 @@ sa3_status_v1 v1_read_adapters(const sa3_adapter_v1* adapters, uint32_t count, u
                 }
             }
         }
+        if (adapter.size >= SA3_SCHEDULED_ADAPTER_V1_MIN_SIZE) {
+            std::memcpy(&spec.interval.min, record + offsetof(sa3_scheduled_adapter_v1, sigma_min), sizeof(float));
+            std::memcpy(&spec.interval.max, record + offsetof(sa3_scheduled_adapter_v1, sigma_max), sizeof(float));
+            if (!spec.interval.valid())
+                return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1, entry + ": " + sa3::kLoraIntervalError);
+        }
         out.push_back(std::move(spec));
     }
     return SA3_STATUS_OK_V1;
@@ -631,8 +646,6 @@ sa3_status_v1 v1_read_lanes(const sa3_request_v1* request, sa3::GenParams& lanes
     lanes.lane_isolation = request->lane_isolation;
     lanes.lane_isolation_until = request->lane_isolation_until;
     lanes.lane_average_until = request->lane_average_until;
-    if (const std::string why = sa3::lora_lanes_error(lanes); !why.empty())
-        return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1, why);
     return SA3_STATUS_OK_V1;
 }
 
@@ -759,16 +772,17 @@ sa3_status_v1 v1_generate_body(sa3_context* context,
         input_samples = planar_input.data();
     }
 
-    std::vector<sa3::LoraSpec> adapter_list;
-    sa3::GenParams lane_params;   // only the lane fields are used
+    sa3::GenParams p;
     try {
         if (const sa3_status_v1 status = v1_read_adapters(request->adapters, request->adapter_count,
-                                                          request->adapter_stride, "adapter", adapter_list, error);
+                                                          request->adapter_stride, "adapter", p.loras, error);
             status != SA3_STATUS_OK_V1)
             return status;
-        if (const sa3_status_v1 status = v1_read_lanes(request, lane_params, error);
+        if (const sa3_status_v1 status = v1_read_lanes(request, p, error);
             status != SA3_STATUS_OK_V1)
             return status;
+        if (const std::string why = sa3::lora_lanes_error(p); !why.empty())
+            return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1, why);
     } catch (const std::bad_alloc&) {
         return fail_v1(error, SA3_STATUS_OUT_OF_MEMORY_V1, "out of memory preparing adapters");
     }
@@ -784,7 +798,6 @@ sa3_status_v1 v1_generate_body(sa3_context* context,
         return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1,
                        "legacy_schedule must be zero or one");
     V1CallbackBridge bridge{request};
-    sa3::GenParams p;
     p.prompt = request->prompt ? request->prompt : "";
     if (request->negative_prompt) p.negative_prompt = request->negative_prompt;
     p.frames = frames;
@@ -850,16 +863,11 @@ sa3_status_v1 v1_generate_body(sa3_context* context,
                 spec.path = std::move(path);
             }
         };
-        resolve(adapter_list);
-        for (auto& lane : lane_params.lora_lanes) resolve(lane.loras);
+        resolve(p.loras);
+        for (auto& lane : p.lora_lanes) resolve(lane.loras);
     } catch (const std::exception& e) {
         return fail_v1(error, SA3_STATUS_IO_ERROR_V1, e.what());
     }
-    p.loras = std::move(adapter_list);
-    p.lora_lanes = std::move(lane_params.lora_lanes);
-    p.lane_isolation = lane_params.lane_isolation;
-    p.lane_isolation_until = lane_params.lane_isolation_until;
-    p.lane_average_until = lane_params.lane_average_until;
 
     if (request->on_progress) {
         V1CallbackBridge* b = &bridge;
@@ -1277,6 +1285,7 @@ const sa3_api_v1 k_api_v1 = {
     v1_lane_init,
     v1_adapter_info,
     v1_filtered_adapter_init,
+    v1_scheduled_adapter_init,
     {nullptr}
 };
 

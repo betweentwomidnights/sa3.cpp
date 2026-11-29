@@ -59,6 +59,25 @@ int main() {
     expect_near(at(plain, 12.0f), 1.0f, "plain: held after the end");
     expect_near(at({{5.0f, 0.7f}}, 1.0f), 0.7f, "single point: constant");
 
+    sa3::GenParams params;
+    params.loras = {{"early", 1.0f, {}, {0.5f, 1.0f}},
+                    {"all"},
+                    {"midpoint", 1.0f, {}, {0.5f, 0.5f}},
+                    {"late", 1.0f, {}, {0.0f, 0.75f}}};
+    auto expect_active = [&](float sigma, const std::vector<size_t>& want) {
+        if (sa3::lora_active_indices(params.loras, sigma) != want) {
+            std::fprintf(stderr, "FAIL: active adapter order at sigma %g\n", sigma);
+            ++fails;
+        }
+    };
+    expect_active(1.0f, {0, 1});
+    expect_active(0.75f, {0, 1, 3});
+    expect_active(0.5f, {0, 1, 2, 3});
+    expect_active(0.25f, {1, 3});
+    if (!sa3::lora_lanes_error(params).empty()) ++fails;
+    params.lora_envelope = {{0.0f, 1.0f}};
+    if (sa3::lora_lanes_error(params) != sa3::kLoraIntervalAutomationError) ++fails;
+
     if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     std::printf("ok\n");
     return 0;

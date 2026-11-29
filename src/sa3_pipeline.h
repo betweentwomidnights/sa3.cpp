@@ -26,6 +26,7 @@
 
 #include "encoding.h"
 #include "gguf_model.h"
+#include "ggml-cpp.h"
 #include "tokenizer.h"
 #include "t5gemma.h"
 #include "dit.h"
@@ -918,15 +919,22 @@ inline std::string lora_lanes_error(const GenParams& p) {
         return "";
     };
     if (std::string e = points_error(p.lora_envelope, "lora envelope"); !e.empty()) return e;
+    const bool automated = !p.lora_lanes.empty() || !p.lora_envelope.empty();
     if (p.lora_lanes.size() > kMaxLanes) return "lora lanes: at most 8 lanes";
     for (auto& ln : p.lora_lanes) {
         if (ln.envelope.empty()) return "lora lane: needs at least one envelope point";
         if (std::string e = points_error(ln.envelope, "lora lane"); !e.empty()) return e;
-        for (auto& ls : ln.loras)
+        for (const auto& ls : ln.loras) {
             if (!std::isfinite(ls.strength)) return "lora lane: adapter strengths must be finite";
+            if (!ls.interval.valid()) return kLoraIntervalError;
+            if (ls.interval.restricted()) return kLoraIntervalAutomationError;
+        }
     }
-    for (auto& ls : p.loras)
+    for (const auto& ls : p.loras) {
         if (!std::isfinite(ls.strength)) return "lora: adapter strengths must be finite";
+        if (!ls.interval.valid()) return kLoraIntervalError;
+        if (automated && ls.interval.restricted()) return kLoraIntervalAutomationError;
+    }
     if (p.lora_envelope_mode != "velocity" && p.lora_envelope_mode != "layer")
         return "lora envelope: mode must be 'velocity' or 'layer'";
     if (!std::isfinite(p.lane_isolation) || p.lane_isolation < 0.0f)
@@ -1106,6 +1114,7 @@ inline Pipeline& Pipeline::operator=(Pipeline&& o) noexcept {
 inline GenResult Pipeline::generate(const GenParams& params) {
     const bool prof = profile_enabled();
     throw_if_cancelled(params.should_cancel);
+    if (std::string e = lora_lanes_error(params); !e.empty()) throw std::invalid_argument(e);
 
     // Per-phase lazy loading: load only the model needed at each stage, free when done.
     // Peak VRAM across all phases: max(T5, DiT, SAME) = DiT at 3.0 GB — fits 4 GB cards.
@@ -1151,6 +1160,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         } else {
             if (!ls.excluded_layers.empty())
                 throw std::runtime_error("layer_filter requires a DiT adapter: " + ls.path);
+            if (ls.interval.restricted())
+                throw std::runtime_error("interval requires a DiT adapter: " + ls.path);
             ae_want.push_back({ls.path, ls.strength});
         }
     }
@@ -1484,7 +1495,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         lanes.push_back({dit_loras_want, params.lora_envelope, ""});
         dit_loras_want.clear();
     }
-    if (std::string e = lora_lanes_error(params); !e.empty()) throw std::runtime_error(e);
     std::vector<float> lane_peak;
     for (auto& ln : lanes) {
         float peak = 0.0f;
@@ -1739,17 +1749,14 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     if (!DIT.ctx) DIT = load_gguf(paths_.dit.c_str(), backend_);
     throw_if_cancelled(params.should_cancel);
 
-    // Applied here, AFTER the DiT is resident (loaded just above), so the in-place weight
-    // override lands on real tensors. apply_loras is IN-PLACE over the DiT base, so changing
-    // adapters/strength needs a clean base: reload + re-apply only when this request's set
-    // differs from what's already baked in (resident back-to-back requests with the SAME
-    // adapters skip the work; a change pays a reload).
-    // Lanes keep every adapter functional in dit_passes_, so the ordinary chain is emptied here
-    // and the block below just leaves a clean, unmerged base.
+    // Lanes own their functional chains in dit_passes_ and start from a clean DiT base.
     std::vector<LoraSpec> shared_dit;
     if (use_lanes) shared_dit = std::move(dit_loras_want), dit_loras_want.clear();
     const bool env_needs_functional = use_env && !dit_loras_want.empty();
-    if (dit_loras_ != dit_loras_want || (dit_merged_ && (env_needs_functional || dit_loras_.empty()))) {
+    // An unchanged chain can reuse resident adapters; switching away from a merged chain
+    // requires a pristine base before applying the next one.
+    auto prepare_dit_adapters = [&](const std::vector<LoraSpec>& want) {
+        if (dit_loras_ == want && !(dit_merged_ && (env_needs_functional || dit_loras_.empty()))) return;
         throw_if_cancelled(params.should_cancel);
         if (dit_merged_) {                   // prior request BAKED adapters in -> reload a clean base
             DIT.free();
@@ -1759,8 +1766,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         dit_functional_.free();              // functional adapters leave the base untouched
         dit_adapters_.clear();
         dit_loras_.clear();
-        if (!dit_loras_want.empty()) {
-            for (const auto& ls : dit_loras_want) dit_adapters_.push_back(sa3::load_lora(ls, DIT.backend));
+        if (!want.empty()) {
+            for (const auto& ls : want) dit_adapters_.push_back(sa3::load_lora(ls, DIT.backend));
             // A quantized base can only take the functional path: merging would have to read W
             // out and write W_eff back, and neither has a route for k-quant types. On an f16/f32
             // base the merge is still the default (it costs nothing per step); SA3_FUNCTIONAL_LORA
@@ -1790,14 +1797,29 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                 identity = !dit_merged_;
                 dit_adapters_.clear();       // merged into W; nothing to keep resident
             }
-            printf("lora: applied %zu DiT adapter(s) [%s]:\n", dit_loras_want.size(),
+            printf("lora: applied %zu DiT adapter(s) [%s]:\n", want.size(),
                    dit_functional_.active ? "functional" : identity ? "identity" : "merged");
-            for (size_t i = 0; i < dit_loras_want.size(); i++)
-                printf("  [%zu] %s  strength=%.2f\n", i, dit_loras_want[i].path.c_str(), dit_loras_want[i].strength);
+            for (size_t i = 0; i < want.size(); i++)
+                printf("  [%zu] %s  strength=%.2f\n", i, want[i].path.c_str(), want[i].strength);
         }
-        dit_loras_ = dit_loras_want;
+        dit_loras_ = want;
         if (params.should_cancel && params.should_cancel())
             throw_cancelled_after_frugal_cleanup();
+    };
+    const bool scheduled = std::any_of(dit_loras_want.begin(), dit_loras_want.end(),
+                                      [](const LoraSpec& spec) { return spec.interval.restricted(); });
+    auto prepare_interval_chain = [&](const std::vector<size_t>& indices) {
+        std::vector<LoraSpec> want;
+        want.reserve(indices.size());
+        for (size_t i : indices) want.push_back(dit_loras_want[i]);
+        prepare_dit_adapters(want);
+    };
+    std::vector<size_t> active_indices;
+    if (scheduled) {
+        active_indices = lora_active_indices(dit_loras_want, sigmas.front());
+        prepare_interval_chain(active_indices);
+    } else {
+        prepare_dit_adapters(dit_loras_want);
     }
     if (use_lanes) {
         // pass 0 = shared adapters alone; pass k = shared + lane k at its peak
@@ -1849,18 +1871,12 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     // ---------- DiT ping-pong ----------
     const int S = dc.mem_tokens + T;
     const double t_dit_total = wall_time_s();
-    double tp_dit = wall_time_s();
-    ggml_init_params dip = { (size_t)512*1024*1024, nullptr, true };
-    ggml_context* dctx = ggml_init(dip);
-    ggml_tensor* x_in  = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.io, T);
-    ggml_tensor* tfeat = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, dc.time_dim);
-    ggml_tensor* cross = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, cond_dim, ctx_len);
-    ggml_tensor* glob  = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, cond_dim);
-    ggml_tensor* pos_d = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, S);
-    ggml_tensor* ones  = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, 1);
-    for (ggml_tensor* t : {x_in, tfeat, cross, glob, pos_d, ones}) ggml_set_input(t);
-    ggml_tensor* local = nullptr;
-    if (!localb.empty()) { local = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.local_dim, T); ggml_set_input(local); }
+    ggml_context_ptr graph_context(ggml_init({(size_t)512 * 1024 * 1024, nullptr, true}));
+    if (!graph_context) throw std::bad_alloc();
+    ggml_context* dctx = graph_context.get();
+    ggml_gallocr_ptr alloc_dit;
+    ggml_tensor *x_in = nullptr, *tfeat = nullptr, *cross = nullptr, *glob = nullptr;
+    ggml_tensor *pos_d = nullptr, *ones = nullptr, *local = nullptr;
     // Automation: a lane's breakpoints sampled at each latent frame's centre, relative to the peak
     // its chain was built at (see envelope_amount).
     const int spf = sc.patch_size * sc.output_seg;
@@ -1880,9 +1896,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         for (float v : envT) mean += v;
         envS.assign(dc.mem_tokens, (float)(mean / std::max(1, T)));   // memory tokens carry the mean
         envS.insert(envS.end(), envT.begin(), envT.end());
-        denv.eS = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, S);
-        denv.eT = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, T);
-        ggml_set_input(denv.eS); ggml_set_input(denv.eT);
         printf("lora envelope (layer): peak %.3f, frame amount %.3f..%.3f (x peak)\n", env_peak,
                *std::min_element(envT.begin(), envT.end()), *std::max_element(envT.begin(), envT.end()));
     }
@@ -1917,60 +1930,79 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
     };
     ggml_tensor* vel = nullptr;
-    if (use_lanes) {
-        auto map_of = [&](size_t i) { return dit_passes_[i].fl.active ? &dit_passes_[i].fl.map : nullptr; };
-        lane_in.resize(lanes.size());
-        for (size_t k = 0; k < lanes.size(); k++) {
-            LaneIn& li = lane_in[k];
-            li.eb = sample_envelope(lanes[k].envelope, lane_peak[k]);
-            double mean = 0.0;
-            for (float v : li.eb) mean += v;
-            li.eb_avg.assign(li.eb.size(), (float)(mean / std::max<size_t>(1, li.eb.size())));
+    ggml_cgraph* gf_dit = nullptr;
+    auto build_dit_graph = [&]() {
+        double tp_dit = wall_time_s();
+        x_in  = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.io, T);
+        tfeat = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, dc.time_dim);
+        cross = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, cond_dim, ctx_len);
+        glob  = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, cond_dim);
+        pos_d = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, S);
+        ones  = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, 1);
+        for (ggml_tensor* t : {x_in, tfeat, cross, glob, pos_d, ones}) ggml_set_input(t);
+        if (!localb.empty()) { local = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.local_dim, T); ggml_set_input(local); }
+        if (!envS.empty()) {
+            denv.eS = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, S);
+            denv.eT = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, T);
+            ggml_set_input(denv.eS); ggml_set_input(denv.eT);
         }
-        if (params.lane_isolation > 0.0f) {
-            iso_mask = ggml_new_tensor_2d(dctx, GGML_TYPE_F16, S, S);
-            ggml_set_input(iso_mask);
-            const int mem = dc.mem_tokens;
-            iso_on.assign((size_t)S * S, ggml_fp32_to_fp16(0.0f));
-            iso_off = iso_on;
-            for (int i = mem; i < S; i++) for (int j = mem; j < S; j++) {
-                float d = 0.0f;
-                for (auto& li : lane_in) d += std::fabs(li.eb[i - mem] - li.eb[j - mem]);
-                iso_on[(size_t)i * S + j] = ggml_fp32_to_fp16(-params.lane_isolation * d);   // row = query
+        if (use_lanes) {
+            auto map_of = [&](size_t i) { return dit_passes_[i].fl.active ? &dit_passes_[i].fl.map : nullptr; };
+            lane_in.resize(lanes.size());
+            for (size_t k = 0; k < lanes.size(); k++) {
+                LaneIn& li = lane_in[k];
+                li.eb = sample_envelope(lanes[k].envelope, lane_peak[k]);
+                double mean = 0.0;
+                for (float v : li.eb) mean += v;
+                li.eb_avg.assign(li.eb.size(), (float)(mean / std::max<size_t>(1, li.eb.size())));
             }
-            printf("lane isolation: bias %.2f per unit of lane-mix distance while sigma > %.2f\n",
-                   params.lane_isolation, params.lane_isolation_until);
-        }
-        ggml_tensor* v0 = sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local, map_of(0),
-                                           false, nullptr, iso_mask);
-        ggml_tensor* acc = v0;
-        for (size_t k = 0; k < lanes.size(); k++) {
-            LaneIn& li = lane_in[k];
-            li.e = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, T);
-            ggml_set_input(li.e);
-            if (!lanes[k].prompt.empty() && lanes[k].prompt != prompt) {
-                li.crossb = &lane_crossb.at(lanes[k].prompt);
-                li.cross = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, cond_dim, ctx_len);
-                ggml_set_input(li.cross);
+            if (params.lane_isolation > 0.0f) {
+                iso_mask = ggml_new_tensor_2d(dctx, GGML_TYPE_F16, S, S);
+                ggml_set_input(iso_mask);
+                const int mem = dc.mem_tokens;
+                iso_on.assign((size_t)S * S, ggml_fp32_to_fp16(0.0f));
+                iso_off = iso_on;
+                for (int i = mem; i < S; i++) for (int j = mem; j < S; j++) {
+                    float d = 0.0f;
+                    for (auto& li : lane_in) d += std::fabs(li.eb[i - mem] - li.eb[j - mem]);
+                    iso_on[(size_t)i * S + j] = ggml_fp32_to_fp16(-params.lane_isolation * d);   // row = query
+                }
+                printf("lane isolation: bias %.2f per unit of lane-mix distance while sigma > %.2f\n",
+                       params.lane_isolation, params.lane_isolation_until);
             }
-            ggml_tensor* vk = sa3::dit_forward(dctx, DIT, x_in, tfeat, li.cross ? li.cross : cross, glob,
-                                               pos_d, ones, dc, local, map_of(k + 1), false, nullptr, iso_mask);
-            acc = ggml_add(dctx, acc, ggml_mul(dctx, ggml_sub(dctx, vk, v0), li.e));   // broadcast over io
+            ggml_tensor* v0 = sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local, map_of(0),
+                                               false, nullptr, iso_mask);
+            ggml_tensor* acc = v0;
+            for (size_t k = 0; k < lanes.size(); k++) {
+                LaneIn& li = lane_in[k];
+                li.e = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, T);
+                ggml_set_input(li.e);
+                if (!lanes[k].prompt.empty() && lanes[k].prompt != prompt) {
+                    li.crossb = &lane_crossb.at(lanes[k].prompt);
+                    li.cross = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, cond_dim, ctx_len);
+                    ggml_set_input(li.cross);
+                }
+                ggml_tensor* vk = sa3::dit_forward(dctx, DIT, x_in, tfeat, li.cross ? li.cross : cross, glob,
+                                                   pos_d, ones, dc, local, map_of(k + 1), false, nullptr, iso_mask);
+                acc = ggml_add(dctx, acc, ggml_mul(dctx, ggml_sub(dctx, vk, v0), li.e));   // broadcast over io
+            }
+            vel = ggml_cont(dctx, acc);
+        } else {
+            vel = ggml_cont(dctx, sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local,
+                                                   dit_functional_.active ? &dit_functional_.map : nullptr,
+                                                   false, denv.eS ? &denv : nullptr));
         }
-        vel = ggml_cont(dctx, acc);
-    } else {
-        vel = ggml_cont(dctx, sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local,
-                                               dit_functional_.active ? &dit_functional_.map : nullptr,
-                                               false, denv.eS ? &denv : nullptr));
-    }
-    ggml_set_output(vel);
-    ggml_cgraph* gf_dit = ggml_new_graph_custom(dctx, 32768 * (1 + lane_in.size()), false);
-    ggml_build_forward_expand(gf_dit, vel);
-    profile_log(prof, "dit_build", wall_time_s() - tp_dit);
-    tp_dit = wall_time_s();
-    ggml_gallocr_t alloc_dit = ggml_gallocr_new(ggml_backend_get_default_buffer_type(DIT.backend));
-    ggml_gallocr_alloc_graph(alloc_dit, gf_dit);
-    profile_log(prof, "dit_alloc", wall_time_s() - tp_dit);
+        ggml_set_output(vel);
+        gf_dit = ggml_new_graph_custom(dctx, 32768 * (1 + lane_in.size()), false);
+        ggml_build_forward_expand(gf_dit, vel);
+        profile_log(prof, "dit_build", wall_time_s() - tp_dit);
+        tp_dit = wall_time_s();
+        alloc_dit.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(DIT.backend)));
+        if (!alloc_dit || !ggml_gallocr_alloc_graph(alloc_dit.get(), gf_dit))
+            throw std::runtime_error("DiT sampling graph allocation failed");
+        profile_log(prof, "dit_alloc", wall_time_s() - tp_dit);
+    };
+    build_dit_graph();
     std::vector<int32_t> posb(S); for (int i = 0; i < S; i++) posb[i] = i;
     const float one = 1.0f;
     std::vector<float> tf, vbuf(N), vbuf_unc, vcfg;   // vbuf = conditioned velocity; vcfg = guided (CFG)
@@ -1978,6 +2010,18 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     bool dit_cancelled = false;
     for (int i = 0; i < steps; i++) {
         if (params.should_cancel && params.should_cancel()) { dit_cancelled = true; break; }
+        if (scheduled) {
+            auto next = lora_active_indices(dit_loras_want, sigmas[i]);
+            if (next != active_indices) {
+                // The graph references the current weights and functional constants.
+                // Release it before either can be replaced, and keep only one graph resident.
+                alloc_dit.reset();
+                ggml_reset(dctx);
+                prepare_interval_chain(next);
+                build_dit_graph();
+                active_indices = std::move(next);
+            }
+        }
         double ts = wall_time_s();
         iso_sigma = sigmas[i];
         ggml_backend_tensor_set(cross, crossb.data(), 0, crossb.size()*sizeof(float));
@@ -2043,7 +2087,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     profile_log(prof, "dit_compute", dit_compute);
     profile_log(prof, "dit_get_update", dit_download_update);
     profile_log(prof, "dit_total", wall_time_s() - t_dit_total);
-    ggml_gallocr_free(alloc_dit); ggml_free(dctx);
+    alloc_dit.reset();
+    graph_context.reset();
     if (!keep_models) { DIT.free(); dit_loras_.clear(); dit_merged_ = false;
                        dit_functional_.free(); dit_adapters_.clear(); free_dit_passes(); }   // DiT gone -> next gen reloads a clean base
     if (!backend_error.empty())
