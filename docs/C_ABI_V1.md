@@ -116,6 +116,23 @@ request.adapter_stride = sizeof entry;
 For a lane, set `lane.adapters`, `lane.adapter_count`, and `lane.adapter_stride` the same way.
 The `request_init` and `lane_init` defaults still use the original `sa3_adapter_v1` stride.
 
+For a step-based DiT interval, check `api->scheduled_adapter_init` and use an array of
+`sa3_scheduled_adapter_v1`. Its `filtered` prefix also carries the optional layer filter.
+The initializer sets `sigma_min` to 0 and `sigma_max` to 1. Both bounds are inclusive.
+Use non-default intervals on requests without automation lanes. [Interval details](SERVER.md#per-adapter-denoising-intervals)
+
+```c
+/* After checking api->scheduled_adapter_init and initializing request. */
+sa3_scheduled_adapter_v1 entry = {0};
+entry.filtered.adapter.size = sizeof entry;
+api->scheduled_adapter_init(&entry);
+entry.filtered.adapter.path_or_name = "kev";
+entry.sigma_max = 0.5f;
+request.adapters = &entry.filtered.adapter;
+request.adapter_count = 1;
+request.adapter_stride = sizeof entry;
+```
+
 ## Automation lanes
 
 `sa3_request_v1.lanes` draws strength curves over the output timeline. It is the same feature as the

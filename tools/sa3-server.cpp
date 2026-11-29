@@ -1301,10 +1301,22 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
                     break;
                 }
             }
+            sa3::LoraInterval interval;
+            if (yyjson_val* iv = yyjson_obj_get(it, "interval")) {
+                if (!yyjson_is_arr(iv) || yyjson_arr_size(iv) != 2 ||
+                    !yyjson_is_num(yyjson_arr_get(iv, 0)) || !yyjson_is_num(yyjson_arr_get(iv, 1))) {
+                    perr = "LoRA interval must be an array of two numbers [min, max]";
+                    break;
+                }
+                const double lo = yyjson_get_num(yyjson_arr_get(iv, 0));
+                const double hi = yyjson_get_num(yyjson_arr_get(iv, 1));
+                if (!(0.0 <= lo && lo <= hi && hi <= 1.0)) { perr = sa3::kLoraIntervalError; break; }
+                interval = {(float)lo, (float)hi};
+            }
             if (name.empty()) continue;
             std::string p = resolve_lora_path(adir, name);
             if (p.empty()) { perr = "unknown lora '" + name + "'"; break; }
-            out.push_back({std::move(p), strength, std::move(excluded_layers)});
+            out.push_back({std::move(p), strength, std::move(excluded_layers), interval});
         }
     };
     // [[sec, amount], ...] or [{t, amount}, ...] -> breakpoints

@@ -196,6 +196,23 @@ Layer filters apply inside the DiT. The separate `seconds_total` conditioner use
 adapter strengths as usual. Encoder and decoder adapters reject filters with exclusion patterns.
 `GET /health` and `sa3-server --control-info` advertise `capabilities.lora_layer_filter`.
 
+## Per-adapter denoising intervals
+
+Set `interval` on a DiT entry in `loras` to `[min, max]` with `0 <= min <= max <= 1`.
+The adapter applies at sampling steps whose noise level (sigma) is within those inclusive
+bounds. The default is `[0, 1]`. Sigma starts at high noise and generally falls as sampling
+progresses. For example, `[0, 0.5]` applies an adapter during low-noise steps.
+
+```json
+{"loras": [{"name": "kev", "interval": [0.5, 1]}, {"name": "keygen", "interval": [0, 0.5]}]}
+```
+
+Intervals can be combined with `layer_filter` and `strength`. They gate the DiT adapter, and
+its separate conditioner contribution uses the request strength throughout. Use non-default
+intervals on requests without `lora_lanes` or `lora_envelope`.
+When a step switches away from an in-place merged adapter chain, the sampler reloads the clean DiT weights.
+`GET /health` and `sa3-server --control-info` advertise `capabilities.lora_interval`.
+
 ## LoRA automation lanes (`lora_lanes`, `lora_envelope`)
 
 Experimental. `/health.capabilities.lora_lanes` advertises it; a server without that flag

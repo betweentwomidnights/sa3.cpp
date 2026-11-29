@@ -33,15 +33,37 @@
 
 namespace sa3 {
 
+struct LoraInterval {
+    float min = 0.0f;
+    float max = 1.0f;
+
+    bool valid() const { return 0.0f <= min && min <= max && max <= 1.0f; }
+    bool contains(float sigma) const { return min <= sigma && sigma <= max; }
+    bool restricted() const { return min != 0.0f || max != 1.0f; }
+};
+
+inline constexpr const char* kLoraIntervalError = "LoRA interval requires 0 <= min <= max <= 1";
+inline constexpr const char* kLoraIntervalAutomationError = "LoRA intervals require generation without LoRA automation";
+
 struct LoraSpec {
     std::string path;
     float strength = 1.0f;
     std::vector<std::string> excluded_layers = {};
+    LoraInterval interval = {};
 
+    // Resident weights depend on the applied chain. The scheduler selects that chain by interval.
     bool operator==(const LoraSpec& other) const {
         return path == other.path && strength == other.strength && excluded_layers == other.excluded_layers;
     }
 };
+
+inline std::vector<size_t> lora_active_indices(const std::vector<LoraSpec>& specs, float sigma) {
+    std::vector<size_t> active;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].interval.contains(sigma)) active.push_back(i);
+    }
+    return active;
+}
 
 struct LoraAdapter {
     GgufModel   gguf;

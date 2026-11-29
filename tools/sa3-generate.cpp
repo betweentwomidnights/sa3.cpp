@@ -169,6 +169,21 @@ int main(int argc, char** argv) {
             }
             if (!parse_layer_filter(lora_specs.back(), argv[++i], "--lora-layer-filter")) return 1;
         }
+        else if (!strcmp(argv[i], "--lora-interval")) {
+            if (lora_specs.empty() || i + 1 >= argc) {
+                fprintf(stderr, "--lora-interval MIN,MAX must follow a --lora\n");
+                return 1;
+            }
+            const std::string bounds = argv[++i];
+            const size_t comma = bounds.find(',');
+            sa3::LoraInterval interval;
+            if (comma == std::string::npos || !sa3::parse_float_text(bounds.substr(0, comma).c_str(), interval.min) ||
+                !sa3::parse_float_text(bounds.c_str() + comma + 1, interval.max) || !interval.valid()) {
+                fprintf(stderr, "--lora-interval MIN,MAX: %s\n", sa3::kLoraIntervalError);
+                return 1;
+            }
+            lora_specs.back().interval = interval;
+        }
         else if (!strcmp(argv[i], "--dist-shift") && i+1 < argc) {   // selects type + its default params
             dist_shift = argv[++i];
             sa3::dist_shift_defaults(dist_shift, ds_p1, ds_p2, ds_p3, ds_p4);
@@ -291,7 +306,7 @@ int main(int argc, char** argv) {
                         "                     [--t5-encoding ENC  text encoder precision; default auto, prefers F16]\n"
                         "                     [--ae-encoding ENC  autoencoder precision; default auto, prefers F32]\n"
                         "                     | --tok <f> --t5 <f> --cond <f> --dit <f> --same <f>)\n"
-                        "                     --prompt \"...\" [--lora NAME|PATH [--lora-strength S] [--lora-layer-filter PATTERNS]]...\n"
+                        "                     --prompt \"...\" [--lora NAME|PATH [--lora-strength S] [--lora-layer-filter PATTERNS] [--lora-interval MIN,MAX]]...\n"
                         "                     [--lora-envelope SEC:AMT,SEC:AMT... [--lora-envelope-mode velocity|layer]]\n"
                         "                     [--lane NAME[+NAME...] --lane-envelope SEC:AMT,... [--lane-strength S] [--lane-prompt \"...\"] [--lane-layer-filter INDEX PATTERNS]...]...\n"
                         "                     [--lane-isolation B [--lane-isolation-until SIGMA]] [--lane-average-until SIGMA] [--duration SEC | --frames N] [--steps N] [--threads N] [--seed S] [--rng mt19937|torch-cuda [--rng-cuda-blocks N]]\n"

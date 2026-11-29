@@ -36,7 +36,7 @@ inline std::string runtime_json_quote(const char* input) {
 inline const char* sa3_server_capabilities_json() {
     return "{\"fixed_prefix\":true,\"request_splice\":true,"
            "\"conditioning_duration\":true,\"model_lifecycle\":true,\"lora_lanes\":true,"
-           "\"lora_layer_filter\":true}";
+           "\"lora_layer_filter\":true,\"lora_interval\":true}";
 }
 
 inline std::string sa3_server_control_info_json() {

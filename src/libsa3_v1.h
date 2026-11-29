@@ -141,6 +141,15 @@ typedef struct {
     const char* layer_filter; /* DiT only. NULL or empty applies the adapter to all layers. */
 } sa3_filtered_adapter_v1;
 
+/* Extended DiT entry for standard generation. Set filtered.adapter.size to the full
+ * struct size before calling scheduled_adapter_init. Point request.adapters to the first
+ * entry's filtered.adapter and use sizeof(sa3_scheduled_adapter_v1) as adapter_stride. */
+typedef struct {
+    sa3_filtered_adapter_v1 filtered;
+    float sigma_min; /* Inclusive lower bound in [0, 1]. Default 0. */
+    float sigma_max; /* Inclusive upper bound in [0, 1]. Default 1. */
+} sa3_scheduled_adapter_v1;
+
 #define SA3_MAX_LANES_V1 8u
 #define SA3_MAX_LANE_POINTS_V1 256u
 
@@ -360,7 +369,10 @@ typedef struct sa3_api_v1 {
     /* NULL on runtimes that predate layer filters. */
     void (SA3_CALL *filtered_adapter_init)(sa3_filtered_adapter_v1* adapter);
 
-    sa3_reserved_function_v1 reserved[13];
+    /* NULL on runtimes that predate per-adapter sigma intervals. */
+    void (SA3_CALL *scheduled_adapter_init)(sa3_scheduled_adapter_v1* adapter);
+
+    sa3_reserved_function_v1 reserved[12];
 } sa3_api_v1;
 
 /* Frozen V1 prefixes. Where a type is appendable, these expressions must continue to name the
@@ -377,6 +389,9 @@ typedef struct sa3_api_v1 {
 #define SA3_FILTERED_ADAPTER_V1_MIN_SIZE \
     ((uint32_t)(offsetof(sa3_filtered_adapter_v1, layer_filter) + \
                 sizeof(((sa3_filtered_adapter_v1*)0)->layer_filter)))
+#define SA3_SCHEDULED_ADAPTER_V1_MIN_SIZE \
+    ((uint32_t)(offsetof(sa3_scheduled_adapter_v1, sigma_max) + \
+                sizeof(((sa3_scheduled_adapter_v1*)0)->sigma_max)))
 #define SA3_LOUDNESS_V1_MIN_SIZE \
     ((uint32_t)(offsetof(sa3_loudness_v1, latent_shift) + sizeof(((sa3_loudness_v1*)0)->latent_shift)))
 #define SA3_CONTINUATION_V1_MIN_SIZE \
