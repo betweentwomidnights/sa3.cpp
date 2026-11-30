@@ -37,9 +37,11 @@ inference WAV is byte-identical before and after the patch. A 32x16 threadgroup/
 adapter byte-identical and peak RSS at 5.75 GiB. The immutable tag `sa3-training-v1-metal` points to
 the exact audited commit `922875a6`; PR #1's merge commit `f75b63f6` has the same source tree.
 
-Three pins have followed on the same v0.16.0 line. None is a new backend milestone, so none carries
-a new tag, and all three are merged and reachable from `feature/sa3-training-vulkan-v0.16.0`, which
-is what the pin policy below requires.
+Four pins have followed on the same v0.16.0 line. None is a new backend milestone, so none carries
+a new tag, and all four are merged and reachable from `feature/sa3-training-vulkan-v0.16.0`, which
+is what the pin policy below requires. The first three are described here. The fourth, `3d9d897a`,
+makes Metal decline `OUT_PROD` on GPUs without SIMD-group matrices (the iOS simulator, A13 and
+older), where it had trapped on dispatch.
 
 **Q4_K_M / q5_K `get_rows`** (ggml PR #2, merge `f561ab0d`, pinned at `e9c70fd6`). Fixes k-quant
 element dequantization in `get_rows` and adds gguf tensor ndims accessors. Landed with the
@@ -216,11 +218,27 @@ gitlink to its exact commit. Keep every published pin reachable from the public 
 | Q4_K_M `get_rows` fix | — (bug fix) | ggml `v0.16.0` (`524f974b`) | `feature/sa3-training-vulkan-v0.16.0` (PR #2) | `e9c70fd6` | CPU, CUDA, Vulkan, Metal |
 | Wide-row `SET` fix | — (bug fix) | ggml `v0.16.0` (`524f974b`) | `feature/sa3-training-vulkan-v0.16.0` (PR #3) | `5e4d3a8c` | CPU, CUDA, Vulkan, Metal |
 | Quantized-base training | — (see note) | ggml `v0.16.0` (`524f974b`) | `feature/sa3-training-vulkan-v0.16.0` (PR #4) | `ba817aa1` | CPU, CUDA, Vulkan, Metal |
-| Metal `DIAG_MASK_INF` | — (bug fix) | ggml `v0.29.0` (`57e2c2ca`) | `feature/shared-sa3-acestep-v0.17` (PR #24) | `ccf617d2` | CPU, CUDA, Vulkan, Metal |
+| Metal `OUT_PROD` SIMD-group guard | — (bug fix) | ggml `v0.16.0` (`524f974b`) | `feature/sa3-training-vulkan-v0.16.0` (direct commit) | `3d9d897a` | CPU, CUDA, Vulkan, Metal |
+| Shared 0.17 fork | — (upstream refresh) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PR #5) | `19c5421c` | CPU, CUDA, Vulkan, Metal |
+| CUDA TF32 opt-out, transposed-copy contiguity | — (bug fix) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PR #6) | `fff93d27` | CPU, CUDA, Vulkan, Metal |
+| Vulkan `GGML_PREC_F32`, in-place batch stride, `PAD_REFLECT_1D` | — (bug fix) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PR #10, with #7–#9) | `07f9348a` | CPU, CUDA, Vulkan, Metal |
+| Metal `GGML_PREC_F32` in `mul_mm`, partial-simdgroup norms | — (bug fix) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PR #11) | `f30f0cdc` | CPU, CUDA, Vulkan, Metal |
+| `GGML_LIBRARY_PREFIX` | — (build) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PR #12) | `ca7bcb6f` | CPU, CUDA, Vulkan, Metal |
+| Vulkan BF16 training backward, correctness backports | — (see note) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PRs #13, #14) | `60f49e09` | CPU, CUDA, Vulkan, Metal |
+| Batch-1 `im2col` fast paths | — (performance) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PR #15) | `9d0d910b` | CPU, CUDA, Vulkan, Metal |
+| Vulkan `CONV_2D` in fp32 under coopmat | — (bug fix) | ggml `v0.17.0` (`9be31331`) | `feature/shared-sa3-acestep-v0.17` (PR #16) | `4ad3b30b` | CPU, CUDA, Vulkan, Metal |
+| Upstream 0.27 | — (upstream refresh) | ggml `v0.27.0` (`a05c9922`) | `feature/shared-sa3-acestep-v0.17` (PR #19) | `b77ae790` | CPU, CUDA, Vulkan, Metal |
+| Upstream 0.29 | — (upstream refresh) | ggml `v0.29.0` (`57e2c2ca`) | `feature/shared-sa3-acestep-v0.17` (PR #22, with #20, #21) | `e3db5210` | CPU, CUDA, Vulkan, Metal |
+| Precompiled Metal libraries | — (build) | ggml `v0.29.0` (`57e2c2ca`) | `feature/shared-sa3-acestep-v0.17` (PR #23) | `a373144b` | CPU, CUDA, Vulkan, Metal |
+| Metal `DIAG_MASK_INF` | — (see note) | ggml `v0.29.0` (`57e2c2ca`) | `feature/shared-sa3-acestep-v0.17` (PR #24) | `ccf617d2` | CPU, CUDA, Vulkan, Metal |
 
-The pins between `ba817aa1` and `ccf617d2` are missing from this table, among them the move to the
-fork branch shared with the other runtimes and the refreshes onto upstream 0.27 and 0.29.
-`git log --first-parent -p -- ggml` lists every one.
+The rows from `3d9d897a` on were filled in after the fact, from `git log --first-parent -p -- ggml`.
+The fork branch is where each pin is reachable today. The PR is the ggml PR that brought the commit in.
+
+None of them takes a tag. The upstream refreshes carry the same patch stack onto a newer base
+instead of bringing up a backend. Vulkan BF16 backward and Metal `DIAG_MASK_INF` are new
+capabilities on backends that were already audited, like the quantized-base row. Every pin is
+reachable from `feature/shared-sa3-acestep-v0.17`.
 
 The quantized-base row is a new capability rather than a bug fix, but it still takes no tag: it adds a kernel
 to three existing backends instead of bringing up a new one, and every backend it touches was
