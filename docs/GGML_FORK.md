@@ -216,8 +216,13 @@ gitlink to its exact commit. Keep every published pin reachable from the public 
 | Q4_K_M `get_rows` fix | — (bug fix) | ggml `v0.16.0` (`524f974b`) | `feature/sa3-training-vulkan-v0.16.0` (PR #2) | `e9c70fd6` | CPU, CUDA, Vulkan, Metal |
 | Wide-row `SET` fix | — (bug fix) | ggml `v0.16.0` (`524f974b`) | `feature/sa3-training-vulkan-v0.16.0` (PR #3) | `5e4d3a8c` | CPU, CUDA, Vulkan, Metal |
 | Quantized-base training | — (see note) | ggml `v0.16.0` (`524f974b`) | `feature/sa3-training-vulkan-v0.16.0` (PR #4) | `ba817aa1` | CPU, CUDA, Vulkan, Metal |
+| Metal `DIAG_MASK_INF` | — (bug fix) | ggml `v0.29.0` (`57e2c2ca`) | `feature/shared-sa3-acestep-v0.17` (PR #24) | `ccf617d2` | CPU, CUDA, Vulkan, Metal |
 
-The last row is a new capability rather than a bug fix, but it still takes no tag: it adds a kernel
+The pins between `ba817aa1` and `ccf617d2` are missing from this table, among them the move to the
+fork branch shared with the other runtimes and the refreshes onto upstream 0.27 and 0.29.
+`git log --first-parent -p -- ggml` lists every one.
+
+The quantized-base row is a new capability rather than a bug fix, but it still takes no tag: it adds a kernel
 to three existing backends instead of bringing up a new one, and every backend it touches was
 already audited under `sa3-training-v1-metal`.
 
