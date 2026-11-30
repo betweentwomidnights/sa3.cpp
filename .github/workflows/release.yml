@@ -24,6 +24,12 @@ on:
         required: false
         type: boolean
         default: false
+      macos_runner:
+        description: where the macOS package builds; self-hosted is the maintainer's Mac, for when no hosted macOS runner is free
+        required: false
+        type: choice
+        options: [hosted, self-hosted]
+        default: hosted
 
       linux_preview_run_id:
         description: successful Linux CI run to promote (empty keeps the normal build path)
@@ -250,12 +256,15 @@ jobs:
   macos:
     name: macos-universal (metal + cpu)
     # macOS 15: its Rosetta runs the x86_64 slice's AVX2 code, so CI tests both slices.
-    runs-on: macos-15
+    # Hosted macOS arm64 runners are often unavailable ("not acquired ... after
+    # multiple attempts"). A dispatch with macos_runner=self-hosted builds on the
+    # maintainer's Apple silicon Mac instead (see the release docs). Only a
+    # dispatch can choose it: a release event, or anything a pull request
+    # starts, has no inputs and runs hosted.
+    runs-on: ${{ inputs.macos_runner == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}
     if: github.event_name == 'release' || inputs.platforms == 'all' || inputs.platforms == 'macos'
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.macos_runner == 'self-hosted' && 180 || 90 }}
     env:
-      # The macOS 26 SDK builds the separate Metal tensor library for newer GPUs.
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       # Whether the Developer ID and notary secrets exist, without exposing them to every step.
       HAVE_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
@@ -266,6 +275,29 @@ jobs:
         with:
           ref: ${{ env.TAG || github.ref }}
           submodules: recursive
+
+      # The macOS 26 SDK builds the separate Metal tensor library for newer GPUs.
+      # The hosted image has Xcode 26.2 beside other versions; a self-hosted Mac
+      # uses Xcode_26.2.app if it has one, otherwise its selected Xcode.
+      - name: Choose Xcode
+        run: |
+          dir=/Applications/Xcode_26.2.app/Contents/Developer
+          [ -d "$dir" ] || dir="$(xcode-select -p)"
+          sdk="$(DEVELOPER_DIR="$dir" xcrun --sdk macosx --show-sdk-version)"
+          case "$sdk" in
+            2[6-9]*|[3-9][0-9]*) ;;
+            *) echo "packaging needs the macOS 26 SDK (Xcode 26); $dir has $sdk"; exit 1 ;;
+          esac
+          echo "DEVELOPER_DIR=$dir" >> "$GITHUB_ENV"
+          echo "Xcode at $dir, macOS SDK $sdk"
+
+      # The package's x86_64 slice is tested under Rosetta.
+      - name: Check Rosetta
+        run: |
+          arch -x86_64 /usr/bin/true || {
+            echo "Rosetta is needed to test the x86_64 slice: softwareupdate --install-rosetta --agree-to-license"
+            exit 1
+          }
 
       - name: Choose the version
         run: |
@@ -305,7 +337,10 @@ jobs:
           security unlock-keychain -p "$password" "$keychain"
           security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # The search list as it was, for the cleanup step to restore: on a
+          # self-hosted Mac it is the maintainer's own.
+          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains-before"
+          security list-keychains -d user -s "$keychain" $(cat "$RUNNER_TEMP/keychains-before")
           rm -f "$RUNNER_TEMP/cert.p12"
 
           identity="$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" | grep "($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')"
@@ -334,7 +369,11 @@ jobs:
       - name: Remove the signing keychain
         if: always() && env.SIGNING_KEYCHAIN != ''
         run: |
+          if [ -s "$RUNNER_TEMP/keychains-before" ]; then
+            security list-keychains -d user -s $(cat "$RUNNER_TEMP/keychains-before") || true
+          fi
           security delete-keychain "$SIGNING_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/keychains-before"
           rm -f "$RUNNER_TEMP/notary.p8"
 
       - name: Keep the package

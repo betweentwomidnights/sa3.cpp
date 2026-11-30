@@ -174,6 +174,42 @@ Local signing uses `SA3_SIGN_IDENTITY`, `SA3_NOTARY_KEY` (path to .p8),
 packages. Publish v0.2.0 only after the dry runs and Mac inference checks pass.
 
 
+### Building macOS on a self-hosted Mac
+
+Hosted macOS arm64 runners are often unavailable: the job is cancelled with
+"not acquired by Runner of type hosted even after multiple attempts". When that
+happens, dispatch the macOS package onto the maintainer's Apple silicon Mac:
+
+```
+gh workflow run release.yml --ref <branch> -f platforms=macos -f macos_runner=self-hosted
+gh workflow run release.yml --ref <branch> -f tag=vX.Y.Z -f platforms=macos -f macos_runner=self-hosted
+```
+
+The first is a dry run. The second builds, signs, notarizes, attests and
+attaches to an existing release. Only a dispatch can pick the Mac: a release
+event, and anything a pull request starts, has no inputs and runs hosted. The
+job takes Xcode from `/Applications/Xcode_26.2.app` when it exists, otherwise
+the selected Xcode, and needs the macOS 26 SDK. The signing keychain it creates
+is removed afterwards and the user's keychain search list restored.
+
+Setting up the Mac, once per repository:
+
+1. The repository requires approval before running workflows from **all**
+   outside contributors (Settings → Actions → General → "Fork pull request
+   workflows from outside collaborators"). The repository is public; with
+   anything less, a pull request from a returning contributor could run its own
+   workflow on the Mac.
+2. Install Xcode 26, Rosetta (`softwareupdate --install-rosetta
+   --agree-to-license`), CMake and the GitHub CLI.
+3. Settings → Actions → Runners → New self-hosted runner, macOS, ARM64, and
+   follow its commands in a folder of their own. Keep the default labels
+   (`self-hosted`, `macOS`, `ARM64`). Each repository registers its own runner,
+   since the account has no organization to share one; one Mac can run them all.
+4. Run it as a service (`./svc.sh install && ./svc.sh start`) or with `./run.sh`
+   while a release needs it. The service keeps the `PATH` from when it was
+   configured, so configure it from a shell where `cmake` and `gh` are found. The
+   Mac has to be awake and online for the job.
+
 ### CPU audio analysis
 
 The Windows core and macOS tool list include `sa3-audio-analyze`, a standalone
