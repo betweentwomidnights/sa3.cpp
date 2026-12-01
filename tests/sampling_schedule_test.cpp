@@ -14,14 +14,31 @@ static void expect(bool ok, const std::string& message) {
 int main() {
     std::printf("sampling_schedule_test\n");
 
+    // Training conditions on seconds_total = ceil(n_samples / sr), whole seconds only, and the
+    // schedule's effective length is ceil(int(seconds_total * sr) / 4096). A whole-second request
+    // keeps exactly what it had; a fractional one rounds up (sa3.cpp#108).
     const auto one_second = sa3::text2music_duration(44100, 12, 4096);
-    expect(one_second.schedule_frames == 11, "1 s schedule length must use requested samples, not SAME-S even alignment");
-    expect(std::fabs(one_second.seconds_total - 1.0f) < 1e-7f,
-           "1 s conditioner must use exact requested duration");
-    const auto frames_only = sa3::text2music_duration(0, 12, 4096);
-    expect(frames_only.schedule_frames == 12, "--frames schedule length must use its frame count");
-    expect(std::fabs(frames_only.seconds_total - 12.0f * 4096.0f / 44100.0f) < 1e-7f,
-           "--frames conditioner must infer duration from frames");
+    expect(one_second.schedule_frames == 11, "1 s schedule length must use the seconds, not SAME-S even alignment");
+    expect(one_second.seconds_total == 1.0f, "1 s conditions on 1 s");
+    const auto two_seconds = sa3::text2music_duration(88200, 22, 4096);
+    expect(two_seconds.schedule_frames == 22 && two_seconds.seconds_total == 2.0f,
+           "2 s conditions on 2 s over 22 frames");
+    struct Case { int samples; float seconds; int frames; };
+    for (const Case c : {Case{66150, 2.0f, 22}, Case{97020, 3.0f, 33}, Case{110250, 3.0f, 33},
+                         Case{88201, 3.0f, 33}, Case{1, 1.0f, 11}}) {
+        const auto d = sa3::text2music_duration(c.samples, 0, 4096);
+        expect(d.seconds_total == c.seconds && d.schedule_frames == c.frames,
+               std::to_string(c.samples) + " samples must condition on " + std::to_string((int)c.seconds) +
+               " whole seconds over " + std::to_string(c.frames) + " frames, not " +
+               std::to_string(d.seconds_total) + " over " + std::to_string(d.schedule_frames));
+    }
+    // --frames 22 is 2.043 s of audio: training would call that 3 s, not 2.043.
+    const auto frames_only = sa3::text2music_duration(0, 22, 4096);
+    expect(frames_only.seconds_total == 3.0f && frames_only.schedule_frames == 33,
+           "--frames conditions on whole seconds covering its frames");
+    // The canvas a 1.5 s request generates on covers its 2 conditioned seconds even with no tail.
+    expect(sa3::text2music_canvas_frames(two_seconds.seconds_total, 0.0f, 4096) == 22,
+           "a 2 s canvas with no tail is 22 frames");
 
     const auto transform_length = sa3::transform_duration(330750, 4096, 1);
     expect(transform_length.schedule_frames == 87, "transform schedule must include the 0.5 s margin");

@@ -134,15 +134,19 @@ struct Text2MusicDuration {
     float seconds_total = 0.0f;
 };
 
-// Preserve the requested duration for conditioning/schedule length while separately rounding the
-// generated SAME-S canvas to even latent frames. target_n_samp is zero for --frames requests.
+// seconds_total and the schedule length for a text2music request. Stable Audio 3 trains on
+// seconds_total = ceil(n_samples / sr) (stable_audio_3/data/utils.py), always whole seconds, and
+// derives the schedule's effective length from it. A fractional value is one the model never saw:
+// small-sfx at 1.5 s gives steady noise that never goes quiet (sa3.cpp#108). So the request's
+// length rounds up to whole seconds here, and the caller generates on a canvas covering them and
+// cuts the output back to the requested length. target_n_samp is zero for --frames requests.
 inline Text2MusicDuration text2music_duration(int target_n_samp, int aligned_frames,
                                               int samples_per_frame) {
-    if (target_n_samp > 0) {
-        const int64_t frames = ((int64_t)target_n_samp + samples_per_frame - 1) / samples_per_frame;
-        return { (int)std::max<int64_t>(1, frames), (float)target_n_samp / 44100.0f };
-    }
-    return { aligned_frames, (float)aligned_frames * (float)samples_per_frame / 44100.0f };
+    const int64_t samples = target_n_samp > 0 ? (int64_t)target_n_samp
+                                              : (int64_t)aligned_frames * samples_per_frame;
+    const int64_t seconds = std::max<int64_t>(1, (samples + 44099) / 44100);
+    const int64_t frames = (seconds * 44100 + samples_per_frame - 1) / samples_per_frame;
+    return { (int)frames, (float)seconds };
 }
 
 // The text2music latent canvas, sized as stable_audio_3's _adapt_sample_size does:
@@ -1303,10 +1307,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     if (!TE.ctx) TE = load_gguf(paths_.t5.c_str(), backend_);
 
     // text2music: generate a (frames + duration_padding) canvas so the model isn't forced to "end"
-    // the piece in the kept region, then truncate to `frames` at the very end. Exact duration
-    // requests keep their requested seconds_total and effective schedule length; even-aligned
-    // eff_frames and padded T size the latent canvas. Transform uses the source plus hidden
-    // headroom; inpaint derives its length from init audio.
+    // the piece in the kept region, then truncate to `frames` at the very end. Duration and
+    // --frames requests condition on whole seconds, as training does, and the schedule length
+    // follows them; even-aligned eff_frames and padded T size the latent canvas. Transform uses the
+    // source plus hidden headroom; inpaint derives its length from init audio.
     const int max_len = (int)TE.u32("t5g.max_length");
     const int eff_frames = frames;
     const int samples_per_frame = sc.patch_size * sc.output_seg;
@@ -1328,6 +1332,13 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     if (!has_init && duration_padding_sec > 0.0f) {
         const int canvas = sa3::text2music_canvas_frames(conditioned_secs, duration_padding_sec, samples_per_frame);
         pad_frames = std::max(0, canvas - eff_frames);
+    }
+    if (!has_init && params.conditioning_seconds_total <= 0.0f) {
+        // Whole-second conditioning can exceed the request (1.5 s conditions on 2 s). The canvas
+        // covers it even with no tail, as a training canvas always covers seconds_total; the
+        // output is still cut to the requested length. A whole-second request is unchanged.
+        const int cover = sa3::text2music_canvas_frames(conditioned_secs, 0.0f, samples_per_frame);
+        pad_frames = std::max(pad_frames, cover - eff_frames);
     }
     const int T = eff_frames + pad_frames;
     const int cond_dim = tc.dim, ctx_len = max_len + 1;
