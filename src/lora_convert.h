@@ -16,6 +16,7 @@
 #include "utf8_path.h"
 #include "yyjson.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -204,11 +205,14 @@ inline bool convert_lora_safetensors(const std::string& safetensors_path,
     }
     uint64_t hlen = 0;
     std::memcpy(&hlen, buf.data(), 8);   // little-endian header length
-    if (8 + hlen > buf.size()) { err = "bad safetensors header length"; return false; }
+    // Compare without forming 8 + hlen: a crafted length near 2^64 would wrap that sum.
+    if (hlen > buf.size() - 8) { err = "bad safetensors header length"; return false; }
     const size_t data_base = 8 + (size_t)hlen;
 
-    // one adapter tensor to emit: gguf name + shape (safetensors order) + pointer into buf
-    struct Emit { std::string name; std::vector<int64_t> shape; const void* data; size_t n; bool f16; };
+    // one adapter tensor to emit: gguf name + shape (safetensors order) + pointer into buf, and the
+    // validated [begin, end) byte span of that pointer within the data section
+    struct Emit { std::string name; std::vector<int64_t> shape; const void* data; size_t n; bool f16;
+                  uint64_t begin, end; };
     std::vector<Emit> emits;
     int n_targets = 0;
     std::string unmapped;     // first module with no sa3.cpp weight, for the error
@@ -217,6 +221,10 @@ inline bool convert_lora_safetensors(const std::string& safetensors_path,
         yyjson_doc* doc = yyjson_read((char*)buf.data() + 8, (size_t)hlen, 0);
         if (!doc) { err = "invalid safetensors header json"; return false; }
         yyjson_val* root = yyjson_doc_get_root(doc);
+        if (!yyjson_is_obj(root)) {
+            err = "safetensors header is not a JSON object: " + safetensors_path;
+            yyjson_doc_free(doc); return false;
+        }
 
         // With no sidecar, the config lives in __metadata__["lora_config"] as a JSON *string*
         // (save_lora_safetensors json-dumps it, because safetensors metadata is string->string).
@@ -274,24 +282,77 @@ inline bool convert_lora_safetensors(const std::string& safetensors_path,
             if (base.rfind("dit.", 0) == 0) adapts_dit = true;
             yyjson_val* t = yyjson_obj_iter_get_val(key);
             yyjson_val* vd = yyjson_obj_get(t, "dtype");
-            const std::string dtype = vd ? yyjson_get_str(vd) : "?";
+            const std::string dtype = yyjson_is_str(vd) ? yyjson_get_str(vd) : "?";
             if (dtype != "F32" && dtype != "F16") {   // f16 exports (gary4local fp16 training) are upcast below
                 err = "expected F32/F16 tensor, got '" + dtype + "' for " + kname;
                 yyjson_doc_free(doc); return false;
             }
             Emit e; e.name = base + "." + kind; e.f16 = dtype == "F16";
+
+            // Everything below comes from an untrusted header (gary4local converts any adapter a
+            // user imports, in-process in sa3-server), so check it before e.data points into buf:
+            // 1..GGML_MAX_DIMS dims (the ne[] array below is that long), positive integer dims, a
+            // byte size that cannot overflow, and a [begin, end) span inside the data section of
+            // exactly that size.
+            auto bad = [&](const std::string& why) {
+                err = "malformed safetensors tensor " + kname + " in " + safetensors_path + ": " + why;
+                yyjson_doc_free(doc); return false;
+            };
+            const uint64_t esize = e.f16 ? 2 : 4;
             yyjson_val* vs = yyjson_obj_get(t, "shape");
-            size_t n = 1; yyjson_val* dv; yyjson_arr_iter ai; yyjson_arr_iter_init(vs, &ai);
-            while ((dv = yyjson_arr_iter_next(&ai))) { const int64_t d = yyjson_get_sint(dv); e.shape.push_back(d); n *= (size_t)d; }
+            const size_t nd = yyjson_is_arr(vs) ? yyjson_arr_size(vs) : 0;
+            if (nd < 1 || nd > GGML_MAX_DIMS)
+                return bad("shape must be an array of 1 to " + std::to_string(GGML_MAX_DIMS) + " dims");
+            uint64_t n = 1;
+            yyjson_val* dv; yyjson_arr_iter ai; yyjson_arr_iter_init(vs, &ai);
+            while ((dv = yyjson_arr_iter_next(&ai))) {
+                const uint64_t d = yyjson_is_uint(dv) ? yyjson_get_uint(dv) : 0;   // negatives parse as sint
+                if (d == 0) return bad("shape dims must be positive integers");
+                if (d > (UINT64_MAX / esize) / n) return bad("shape element count overflows");
+                n *= d;
+                e.shape.push_back((int64_t)d);   // d * esize fits in uint64, so d < 2^63
+            }
             yyjson_val* vo = yyjson_obj_get(t, "data_offsets");
-            const uint64_t begin = yyjson_get_uint(yyjson_arr_get(vo, 0));
-            e.data = buf.data() + data_base + begin;
-            e.n = n;
+            yyjson_val* vb = yyjson_arr_get(vo, 0);
+            yyjson_val* ve = yyjson_arr_get(vo, 1);
+            if (yyjson_arr_size(vo) != 2 || !yyjson_is_uint(vb) || !yyjson_is_uint(ve))
+                return bad("data_offsets must be two unsigned integers");
+            const uint64_t begin = yyjson_get_uint(vb), end = yyjson_get_uint(ve);
+            const uint64_t data_len = buf.size() - data_base;
+            if (begin > end) return bad("data_offsets begin is after end");
+            if (end > data_len)
+                return bad("data_offsets end " + std::to_string(end) + " is past the " +
+                           std::to_string(data_len) + "-byte data section");
+            if (end - begin != n * esize)
+                return bad("data_offsets span " + std::to_string(end - begin) + " bytes; shape and dtype need " +
+                           std::to_string(n * esize));
+            e.data = buf.data() + data_base + (size_t)begin;
+            e.n = (size_t)n;     // n * esize <= data_len, which fits size_t
+            e.begin = begin; e.end = end;
             emits.push_back(std::move(e));
             mapped_modules[module] = 1;
         }
         n_targets = (int)mapped_modules.size();
         yyjson_doc_free(doc);
+    }
+    // yyjson keeps duplicate object keys, and gguf_add_tensor aborts the process on a duplicate
+    // name. Overlapping spans would let a small file claim many copies of one region and make the
+    // ggml context below (sized from the sum) arbitrarily large; the safetensors spec forbids both.
+    {
+        std::vector<const Emit*> by_offset;
+        std::unordered_map<std::string, int> names;
+        for (const Emit& e : emits) {
+            if (names[e.name]++) { err = "duplicate tensor " + e.name + " in " + safetensors_path; return false; }
+            by_offset.push_back(&e);
+        }
+        std::sort(by_offset.begin(), by_offset.end(),
+                  [](const Emit* a, const Emit* b) { return a->begin < b->begin; });
+        for (size_t i = 1; i < by_offset.size(); ++i)
+            if (by_offset[i]->begin < by_offset[i - 1]->end) {
+                err = "overlapping tensor data for " + by_offset[i - 1]->name + " and " +
+                      by_offset[i]->name + " in " + safetensors_path;
+                return false;
+            }
     }
     if (emits.empty()) {
         err = "no " + std::string(target == "dit" ? "DiT" : target) +
