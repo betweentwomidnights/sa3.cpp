@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sa3_cpp VERSION 0.2.7 LANGUAGES C CXX)
+project(sa3_cpp VERSION 0.2.8 LANGUAGES C CXX)
 
 include(CTest)
 
