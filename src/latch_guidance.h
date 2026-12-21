@@ -161,7 +161,8 @@ inline float criterion_and_grad(const std::string& loss_type,
     return criterion_and_grad("mse", pred, target, C, T, beta, grad_out);
 }
 
-// Soft clip a guidance step vector relative to ||x|| (matches latch_guided.py:_soft_clip_step).
+// Soft clip a guidance step vector relative to ||x|| (matches latch_guided.py:_soft_clip_step):
+//   step *= (lim / n) * tanh(n / lim)   where lim = max(1e-12, c * ||x||), n = max(1e-12, ||step||).
 inline void soft_clip_step(std::vector<float>& step, const std::vector<float>& x, float max_ratio) {
     if (max_ratio <= 0.0f) return;
     double sn = 0.0, xn = 0.0;
@@ -169,12 +170,37 @@ inline void soft_clip_step(std::vector<float>& step, const std::vector<float>& x
         sn += (double)(step[i] * step[i]);
         xn += (double)(x[i] * x[i]);
     }
-    const float s_norm = std::sqrt((float)sn);
-    const float cap = max_ratio * std::sqrt((float)xn);
-    if (s_norm > cap && s_norm > 1e-12f) {
-        const float k = cap / s_norm;
-        for (float& v : step) v *= k;
+    const float n = std::max(1e-12f, std::sqrt((float)sn));
+    const float lim = std::max(1e-12f, max_ratio * std::sqrt((float)xn));
+    const float k = (lim / n) * std::tanh(n / lim);
+    for (float& v : step) v *= k;
+}
+
+// Per-step guide weights normalized over the guide's own active window [start_step, end_step).
+// Matches stable_audio_3/inference/latch_guided.py:_window_scale (no-fade case):
+//   - alpha[i] = max(0, 1 - sigmas[i]) for i in [0, num_steps)  (0 at t = 1.0)
+//   - "alpha": w[i] = alpha[i] inside [start, end), normalized by max(1e-8, sum(w))
+//   - "flat":  w[i] = 1.0      inside [start, end), normalized by max(1e-8, sum(w))
+// Applied identically to both variance guidance (head at t_curr) and mean guidance (head at t=0).
+inline std::vector<float> window_scale(const std::vector<float>& sigmas,
+                                       int start_step, int end_step,
+                                       const std::string& schedule = "alpha") {
+    const int num_steps = (sigmas.size() > 1) ? (int)(sigmas.size() - 1) : 0;
+    std::vector<float> w((size_t)num_steps, 0.0f);
+    if (num_steps <= 0) return w;
+    const int s0 = std::clamp(start_step, 0, num_steps);
+    const int s1 = std::clamp(end_step, 0, num_steps);
+    const bool is_flat = (schedule == "flat");
+    double sum = 0.0;
+    for (int i = s0; i < s1; i++) {
+        const float a = std::max(0.0f, 1.0f - sigmas[(size_t)i]);
+        const float wi = is_flat ? 1.0f : a;
+        w[(size_t)i] = wi;
+        sum += (double)wi;
     }
+    const float denom = std::max(1e-8f, (float)sum);
+    for (int i = 0; i < num_steps; i++) w[(size_t)i] /= denom;
+    return w;
 }
 
 } // namespace sa3::latch_guide

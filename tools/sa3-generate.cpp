@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     std::string params_sampler = "auto";                 // --sampler auto|pingpong|euler
     std::vector<sa3::control::ControlInput> controls;    // --control PATH:VALUES[:GAIN] (values in [-1, 1])
     std::vector<sa3::GenParams::LatchGuideSpec> latch_guides;
-    float latch_rho = 0.0f, latch_mu = 0.0f, latch_gamma = 0.3f, latch_softclip = 0.0f;
+    float latch_rho = 1.0f, latch_mu = 1.0f, latch_gamma = 0.3f, latch_softclip = 0.0f;
     int latch_n_iter = 4;
     std::string latch_loss;
     std::vector<sa3::GenParams::LoraLane> lanes;          // --lane ... (see usage)

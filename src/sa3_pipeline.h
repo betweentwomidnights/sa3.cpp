@@ -844,8 +844,8 @@ struct GenParams {
         bool raw_units = false;
     };
     std::vector<LatchGuideSpec> latch_guides;
-    float latch_rho = 0.0f;          // variance guidance gain (default off unless guides given)
-    float latch_mu  = 0.0f;          // mean guidance gain
+    float latch_rho = 1.0f;          // variance guidance gain (matches Python latch_guided.py default)
+    float latch_mu  = 1.0f;          // mean guidance gain (matches Python latch_guided.py default)
     float latch_gamma = 0.3f;        // noise aug std at t=0
     int   latch_n_iter = 4;          // mean guidance iterations per step
     float latch_softclip = 0.0f;     // max relative step size (0 = off)
@@ -1972,6 +1972,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     std::vector<float> ctrl_cond_buf, ctrl_uncond_buf;
     int ctrl_T = 0;
     if (!params.controls.empty()) {
+        if (params.controls.size() > 1)
+            throw std::invalid_argument("only one --control adapter is supported currently");
+        if (use_lanes)
+            throw std::invalid_argument("--control is not supported with --lane automation yet");
         const auto& cin = params.controls[0];
         ctrl_model = sa3::load_gguf(cin.path.c_str(), DIT.backend);
         ctrl_cfg = sa3::ControlConfig::from(ctrl_model);
@@ -2073,6 +2077,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         float weight = 1.0f;
         int start_step = 0;
         int end_step = 0;
+        std::vector<float> scale;   // per-step window-normalized weights (latch_guided.py:_window_scale)
         std::string loss_type;
     };
     std::vector<ActiveLatch> latches;
@@ -2100,8 +2105,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                     al.target[(size_t)t * (size_t)lc.out_channels + (size_t)c] =
                         resamp_ct[(size_t)c * (size_t)T + (size_t)t];
             al.weight = gs.weight;
-            al.start_step = (int)std::floor(gs.start_pct * (float)steps);
-            al.end_step = (int)std::ceil(gs.end_pct * (float)steps);
+            // Match latch_guided.py: int(num_steps * start_pct), int(num_steps * end_pct)
+            al.start_step = (int)(gs.start_pct * (float)steps);
+            al.end_step = (int)(gs.end_pct * (float)steps);
+            al.scale = sa3::latch_guide::window_scale(sigmas, al.start_step, al.end_step, "alpha");
             al.loss_type = gs.loss_override.empty() ? lc.loss_type : gs.loss_override;
             printf("latch: loaded %s (feat=%s, C=%d, T=%d, loss=%s, steps=[%d,%d))\n",
                    gs.path.c_str(), lc.feature_name.c_str(), lc.out_channels, T,
@@ -2117,15 +2124,16 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     auto eval_latch_grad = [&](const std::vector<float>& xin, float tval, int step_i, std::vector<float>& gsum) {
         gsum.assign(xin.size(), 0.0f);
         bool any = false;
-        const float alpha_s = std::max(0.0f, 1.0f - tval);
         for (auto& al : latches) {
             if (step_i < al.start_step || step_i >= al.end_step) continue;
+            const float st = (step_i >= 0 && (size_t)step_i < al.scale.size()) ? al.scale[(size_t)step_i] : 0.0f;
+            const float w = al.weight * st;
+            if (w == 0.0f) continue;
             any = true;
             const auto& lc = al.runner->cfg;
             al.runner->forward(xin, tval, l_pred);
             sa3::latch_guide::criterion_and_grad(al.loss_type, l_pred, al.target,
                                                  lc.out_channels, T, 1.0f, l_up);
-            const float w = al.weight * (alpha_s > 0.0f ? alpha_s : 1.0f);
             for (float& u : l_up) u *= w;
             al.runner->backward_vjp(xin, tval, l_up, l_gx);
             for (size_t j = 0; j < gsum.size(); j++) gsum[j] += l_gx[j];
