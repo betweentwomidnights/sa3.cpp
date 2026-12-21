@@ -29,7 +29,11 @@
 #include "ggml-cpp.h"
 #include "tokenizer.h"
 #include "t5gemma.h"
+#include "control_adapter.h"
+#include "control_signal.h"
 #include "dit.h"
+#include "latch.h"
+#include "latch_guidance.h"
 #include "same_ae.h"
 #include "lora.h"
 #include "rng.h"
@@ -826,6 +830,25 @@ struct GenParams {
     // LogSNR with rate=0, i.e. byte-identical to the previously-hardcoded schedule.
     std::string dist_shift = "LogSNR";   // "LogSNR" | "Flux" | "Full" | "None"
     bool legacy_schedule = false;        // opt in to the former shift-then-scale C++ schedule
+    std::string sampler = "auto";        // "auto" | "pingpong" | "euler" (auto: euler if dit.objective=="rectified_flow", else pingpong)
+    // Optional rate-agnostic [-1, 1] control adapters (scalar or timeseries; see control_adapter.h).
+    std::vector<sa3::control::ControlInput> controls;
+    // Optional LatCH steering guides (Training-Free Guidance; [-1, 1] curve contract).
+    struct LatchGuideSpec {
+        std::string path;
+        std::vector<float> values;   // normalized [-1, 1] (N=1 constant or arbitrary curve)
+        float weight = 1.0f;
+        float start_pct = 0.0f;
+        float end_pct = 1.0f;
+        std::string loss_override;   // empty -> use GGUF latch.loss_type
+        bool raw_units = false;
+    };
+    std::vector<LatchGuideSpec> latch_guides;
+    float latch_rho = 0.0f;          // variance guidance gain (default off unless guides given)
+    float latch_mu  = 0.0f;          // mean guidance gain
+    float latch_gamma = 0.3f;        // noise aug std at t=0
+    int   latch_n_iter = 4;          // mean guidance iterations per step
+    float latch_softclip = 0.0f;     // max relative step size (0 = off)
     float ds_p1 = 2000.0f;  // LogSNR:anchor_length  Flux:min_length  Full:base_shift
     float ds_p2 = -6.2f;    // LogSNR:anchor_logsnr  Flux:max_length  Full:max_shift
     float ds_p3 = 0.0f;     // LogSNR:rate           Flux:alpha_min   Full:min_length
@@ -1942,6 +1965,30 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     };
     ggml_tensor* vel = nullptr;
     ggml_cgraph* gf_dit = nullptr;
+    // Optional decoupled cross-attention control adapter (scalar or timeseries, [-1, 1] contract).
+    sa3::GgufModel ctrl_model;
+    sa3::ControlConfig ctrl_cfg;
+    sa3::DitControl dit_ctrl;
+    std::vector<float> ctrl_cond_buf, ctrl_uncond_buf;
+    int ctrl_T = 0;
+    if (!params.controls.empty()) {
+        const auto& cin = params.controls[0];
+        ctrl_model = sa3::load_gguf(cin.path.c_str(), DIT.backend);
+        ctrl_cfg = sa3::ControlConfig::from(ctrl_model);
+        if (ctrl_cfg.mode == "timeseries") {
+            sa3::encode_timeseries_control_tokens(ctrl_model, ctrl_cfg, cin, T,
+                                                  ctrl_cond_buf, ctrl_uncond_buf, ctrl_T);
+        } else {
+            const float v = cin.values.empty() ? 0.0f : cin.values[0];
+            sa3::encode_scalar_control_tokens(ctrl_model, ctrl_cfg, v, cin.raw_units,
+                                              ctrl_cond_buf, ctrl_uncond_buf, ctrl_T);
+        }
+        dit_ctrl.W = &ctrl_model;
+        dit_ctrl.gain = cin.gain;
+        dit_ctrl.active = (ctrl_T > 0);
+        printf("control: loaded %s (mode=%s, field=%s, T_ctrl=%d, gain=%.2f)\n",
+               cin.path.c_str(), ctrl_cfg.mode.c_str(), ctrl_cfg.field.c_str(), ctrl_T, cin.gain);
+    }
     auto build_dit_graph = [&]() {
         double tp_dit = wall_time_s();
         x_in  = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.io, T);
@@ -1951,6 +1998,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         pos_d = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, S);
         ones  = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, 1);
         for (ggml_tensor* t : {x_in, tfeat, cross, glob, pos_d, ones}) ggml_set_input(t);
+        if (dit_ctrl.active) {
+            dit_ctrl.tokens = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, ctrl_cfg.control_dim, ctrl_T);
+            ggml_set_input(dit_ctrl.tokens);
+        }
         if (!localb.empty()) { local = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.local_dim, T); ggml_set_input(local); }
         if (!envS.empty()) {
             denv.eS = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, S);
@@ -2001,7 +2052,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         } else {
             vel = ggml_cont(dctx, sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local,
                                                    dit_functional_.active ? &dit_functional_.map : nullptr,
-                                                   false, denv.eS ? &denv : nullptr));
+                                                   false, denv.eS ? &denv : nullptr, nullptr,
+                                                   dit_ctrl.active ? &dit_ctrl : nullptr));
         }
         ggml_set_output(vel);
         gf_dit = ggml_new_graph_custom(dctx, 32768 * (1 + lane_in.size()), false);
@@ -2014,6 +2066,72 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         profile_log(prof, "dit_alloc", wall_time_s() - tp_dit);
     };
     build_dit_graph();
+    // Optional LatCH Training-Free Guidance heads (loaded on DIT.backend, reused across steps).
+    struct ActiveLatch {
+        std::unique_ptr<sa3::LatchRunner> runner;
+        std::vector<float> target;   // [out_channels * T] in model domain
+        float weight = 1.0f;
+        int start_step = 0;
+        int end_step = 0;
+        std::string loss_type;
+    };
+    std::vector<ActiveLatch> latches;
+    if (!params.latch_guides.empty()) {
+        for (const auto& gs : params.latch_guides) {
+            ActiveLatch al;
+            al.runner = std::make_unique<sa3::LatchRunner>();
+            al.runner->load(gs.path, DIT.backend);
+            al.runner->build(T);
+            const auto& lc = al.runner->cfg;
+            std::vector<float> mapped(gs.values.size());
+            for (size_t k = 0; k < gs.values.size(); k++) {
+                mapped[k] = gs.raw_units
+                    ? ((lc.norm.standardized && lc.norm.raw_std > 1e-8f)
+                        ? (gs.values[k] - lc.norm.raw_mean) / lc.norm.raw_std : gs.values[k])
+                    : sa3::control::norm_to_model(gs.values[k], lc.norm);
+            }
+            const size_t n_pts = (lc.out_channels > 0) ? (mapped.size() / (size_t)lc.out_channels) : 0;
+            std::vector<float> resamp_ct;
+            sa3::control::resample_mc_to_T(mapped.data(), lc.out_channels, std::max<size_t>(1, n_pts), T, resamp_ct);
+            // Transpose [C, T] -> [T, C] (ggml ne = [C, T], channel fastest)
+            al.target.resize((size_t)lc.out_channels * (size_t)T);
+            for (int t = 0; t < T; t++)
+                for (int c = 0; c < lc.out_channels; c++)
+                    al.target[(size_t)t * (size_t)lc.out_channels + (size_t)c] =
+                        resamp_ct[(size_t)c * (size_t)T + (size_t)t];
+            al.weight = gs.weight;
+            al.start_step = (int)std::floor(gs.start_pct * (float)steps);
+            al.end_step = (int)std::ceil(gs.end_pct * (float)steps);
+            al.loss_type = gs.loss_override.empty() ? lc.loss_type : gs.loss_override;
+            printf("latch: loaded %s (feat=%s, C=%d, T=%d, loss=%s, steps=[%d,%d))\n",
+                   gs.path.c_str(), lc.feature_name.c_str(), lc.out_channels, T,
+                   al.loss_type.c_str(), al.start_step, al.end_step);
+            latches.push_back(std::move(al));
+        }
+    }
+    const float latch_rho = (params.latch_rho > 0.0f) ? params.latch_rho : 0.0f;
+    const float latch_mu  = (params.latch_mu  > 0.0f) ? params.latch_mu  : 0.0f;
+    std::vector<float> l_pred, l_up, l_gx, l_gsum, l_z0, l_zin, l_vguided;
+    std::mt19937 latch_rng((uint32_t)(params.seed ^ 0x9e3779b9u));
+    std::normal_distribution<float> latch_nd(0.0f, 1.0f);
+    auto eval_latch_grad = [&](const std::vector<float>& xin, float tval, int step_i, std::vector<float>& gsum) {
+        gsum.assign(xin.size(), 0.0f);
+        bool any = false;
+        const float alpha_s = std::max(0.0f, 1.0f - tval);
+        for (auto& al : latches) {
+            if (step_i < al.start_step || step_i >= al.end_step) continue;
+            any = true;
+            const auto& lc = al.runner->cfg;
+            al.runner->forward(xin, tval, l_pred);
+            sa3::latch_guide::criterion_and_grad(al.loss_type, l_pred, al.target,
+                                                 lc.out_channels, T, 1.0f, l_up);
+            const float w = al.weight * (alpha_s > 0.0f ? alpha_s : 1.0f);
+            for (float& u : l_up) u *= w;
+            al.runner->backward_vjp(xin, tval, l_up, l_gx);
+            for (size_t j = 0; j < gsum.size(); j++) gsum[j] += l_gx[j];
+        }
+        return any;
+    };
     std::vector<int32_t> posb(S); for (int i = 0; i < S; i++) posb[i] = i;
     const float one = 1.0f;
     std::vector<float> tf, vbuf(N), vbuf_unc, vcfg;   // vbuf = conditioned velocity; vcfg = guided (CFG)
@@ -2040,9 +2158,19 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         ggml_backend_tensor_set(pos_d, posb.data(),   0, posb.size()*sizeof(int32_t));
         ggml_backend_tensor_set(ones,  &one, 0, sizeof(float));
         if (local) ggml_backend_tensor_set(local, localb.data(), 0, localb.size()*sizeof(float));
+        if (dit_ctrl.active && dit_ctrl.tokens)
+            ggml_backend_tensor_set(dit_ctrl.tokens, ctrl_cond_buf.data(), 0, ctrl_cond_buf.size()*sizeof(float));
         set_env();
         set_lanes(false);
         parity.get("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
+        // LatCH Seam 1: variance guidance on host_x at true t = sigmas[i] before DiT forward.
+        if (!latches.empty() && latch_rho > 0.0f) {
+            if (eval_latch_grad(host_x, sigmas[i], i, l_gsum)) {
+                for (float& g : l_gsum) g *= latch_rho;
+                sa3::latch_guide::soft_clip_step(l_gsum, host_x, params.latch_softclip);
+                for (size_t j = 0; j < host_x.size(); j++) host_x[j] -= l_gsum[j];
+            }
+        }
         ggml_backend_tensor_set(x_in,  host_x.data(), 0, N*sizeof(float));
         expo_features(sigmas[i], tf, dc.time_dim, dc.time_min_freq, dc.time_max_freq);
         ggml_backend_tensor_set(tfeat, tf.data(), 0, tf.size()*sizeof(float));
@@ -2066,6 +2194,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             ggml_backend_tensor_set(pos_d, posb.data(), 0, posb.size()*sizeof(int32_t));
             ggml_backend_tensor_set(ones,  &one, 0, sizeof(float));
             if (local) ggml_backend_tensor_set(local, localb.data(), 0, localb.size()*sizeof(float));
+            if (dit_ctrl.active && dit_ctrl.tokens)
+                ggml_backend_tensor_set(dit_ctrl.tokens, ctrl_uncond_buf.data(), 0, ctrl_uncond_buf.size()*sizeof(float));
             set_env();
             set_lanes(true);
             ggml_backend_tensor_set(cross, uncond_crossb.data(), 0, uncond_crossb.size()*sizeof(float));
@@ -2080,9 +2210,43 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
         parity.put("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
         parity.put("step" + std::to_string(i) + "_v.f32", v_use, (size_t)N);
-        sa3::sampling::rf_pingpong_step(host_x.data(), v_use,
-                                        stepnoise.data() + (size_t)i*N, (size_t)N,
-                                        tcur, tnext);
+        // LatCH Seam 2: mean guidance on clean estimate z0 at t=0 before sampler step.
+        if (!latches.empty() && latch_mu > 0.0f) {
+            l_z0.resize((size_t)N);
+            for (int j = 0; j < N; j++) l_z0[(size_t)j] = host_x[(size_t)j] - tcur * v_use[j];
+            bool guided_any = false;
+            for (int it = 0; it < std::max(1, params.latch_n_iter); it++) {
+                l_zin.resize((size_t)N);
+                if (params.latch_gamma > 0.0f) {
+                    for (int j = 0; j < N; j++) l_zin[(size_t)j] = l_z0[(size_t)j] + params.latch_gamma * latch_nd(latch_rng);
+                } else {
+                    l_zin = l_z0;
+                }
+                if (!eval_latch_grad(l_zin, 0.0f, i, l_gsum)) break;
+                guided_any = true;
+                for (float& g : l_gsum) g *= latch_mu;
+                sa3::latch_guide::soft_clip_step(l_gsum, l_z0, params.latch_softclip);
+                for (int j = 0; j < N; j++) l_z0[(size_t)j] -= l_gsum[(size_t)j];
+            }
+            if (guided_any) {
+                const float denom = std::max(tcur, 1e-6f);
+                l_vguided.resize((size_t)N);
+                for (int j = 0; j < N; j++) l_vguided[(size_t)j] = (host_x[(size_t)j] - l_z0[(size_t)j]) / denom;
+                v_use = l_vguided.data();
+            }
+        }
+        std::string dit_objective;
+        if (int ok = gguf_find_key(DIT.gguf, "dit.objective"); ok >= 0)
+            dit_objective = gguf_get_val_str(DIT.gguf, ok);
+        const bool use_euler = (params.sampler == "euler") ||
+            (params.sampler == "auto" && dit_objective == "rectified_flow");
+        if (use_euler) {
+            sa3::sampling::rf_euler_step(host_x.data(), v_use, (size_t)N, tcur, tnext);
+        } else {
+            sa3::sampling::rf_pingpong_step(host_x.data(), v_use,
+                                            stepnoise.data() + (size_t)i*N, (size_t)N,
+                                            tcur, tnext);
+        }
         if (params.fixed_prefix)
             sa3::sampling::rf_impose_prefix(host_x.data(), z_init.data(), prefix_noise.data(),
                                             prefix_noise.size(), tnext);

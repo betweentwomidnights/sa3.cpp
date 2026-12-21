@@ -67,6 +67,12 @@ int main(int argc, char** argv) {
     const char* wav_p = "song.wav";
     std::vector<std::pair<float,float>> lora_envelope;   // --lora-envelope: strength automation
     std::string lora_envelope_mode = "velocity";         // --lora-envelope-mode velocity|layer
+    std::string params_sampler = "auto";                 // --sampler auto|pingpong|euler
+    std::vector<sa3::control::ControlInput> controls;    // --control PATH:VALUES[:GAIN] (values in [-1, 1])
+    std::vector<sa3::GenParams::LatchGuideSpec> latch_guides;
+    float latch_rho = 0.0f, latch_mu = 0.0f, latch_gamma = 0.3f, latch_softclip = 0.0f;
+    int latch_n_iter = 4;
+    std::string latch_loss;
     std::vector<sa3::GenParams::LoraLane> lanes;          // --lane ... (see usage)
     float lane_isolation = 0.0f, lane_isolation_until = 0.9f, lane_average_until = 0.0f;
     const char* init_p = nullptr;            // audio2audio / inpaint: source WAV (encoded to z_init)
@@ -106,6 +112,57 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--frames") && i+1 < argc) { frames = atoi(argv[++i]); frames_set = true; }
         else if (!strcmp(argv[i], "--duration") && i+1 < argc) { duration_sec = atof(argv[++i]); duration_set = true; }
         else if (!strcmp(argv[i], "--steps")  && i+1 < argc) steps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--sampler") && i+1 < argc) params_sampler = argv[++i];
+        else if (!strcmp(argv[i], "--control") && i+1 < argc) {
+            std::string spec = argv[++i];
+            size_t c1 = spec.find(':');
+            if (c1 == std::string::npos) {
+                fprintf(stderr, "--control expects PATH:VAL[,VAL...][:GAIN] (values in [-1, 1])\n");
+                return 1;
+            }
+            sa3::control::ControlInput ci;
+            ci.path = spec.substr(0, c1);
+            size_t c2 = spec.find(':', c1 + 1);
+            std::string vstr = (c2 == std::string::npos) ? spec.substr(c1 + 1) : spec.substr(c1 + 1, c2 - c1 - 1);
+            if (c2 != std::string::npos) ci.gain = (float)atof(spec.substr(c2 + 1).c_str());
+            size_t p = 0;
+            while (p < vstr.size()) {
+                size_t comma = vstr.find(',', p);
+                std::string tok = (comma == std::string::npos) ? vstr.substr(p) : vstr.substr(p, comma - p);
+                ci.values.push_back((float)atof(tok.c_str()));
+                if (comma == std::string::npos) break;
+                p = comma + 1;
+            }
+            controls.push_back(std::move(ci));
+        }
+        else if (!strcmp(argv[i], "--latch") && i+1 < argc) {
+            std::string spec = argv[++i];
+            size_t c1 = spec.find(':');
+            if (c1 == std::string::npos) {
+                fprintf(stderr, "--latch expects PATH:VAL[,VAL...][:WEIGHT] (values in [-1, 1])\n");
+                return 1;
+            }
+            sa3::GenParams::LatchGuideSpec gs;
+            gs.path = spec.substr(0, c1);
+            size_t c2 = spec.find(':', c1 + 1);
+            std::string vstr = (c2 == std::string::npos) ? spec.substr(c1 + 1) : spec.substr(c1 + 1, c2 - c1 - 1);
+            if (c2 != std::string::npos) gs.weight = (float)atof(spec.substr(c2 + 1).c_str());
+            size_t p = 0;
+            while (p < vstr.size()) {
+                size_t comma = vstr.find(',', p);
+                std::string tok = (comma == std::string::npos) ? vstr.substr(p) : vstr.substr(p, comma - p);
+                gs.values.push_back((float)atof(tok.c_str()));
+                if (comma == std::string::npos) break;
+                p = comma + 1;
+            }
+            latch_guides.push_back(std::move(gs));
+        }
+        else if (!strcmp(argv[i], "--latch-rho") && i+1 < argc) latch_rho = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-mu") && i+1 < argc) latch_mu = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-gamma") && i+1 < argc) latch_gamma = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-iter") && i+1 < argc) latch_n_iter = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-softclip") && i+1 < argc) latch_softclip = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-loss") && i+1 < argc) latch_loss = argv[++i];
         else if (!strcmp(argv[i], "--threads") && i+1 < argc) { cpu_threads = atoi(argv[++i]); threads_set = true; }
         else if (!strcmp(argv[i], "--seed")   && i+1 < argc) seed = strtoll(argv[++i], nullptr, 10);
         else if (!strcmp(argv[i], "--rng")    && i+1 < argc) rng = argv[++i];
@@ -375,6 +432,16 @@ int main(int argc, char** argv) {
     params.frames            = frames;
     params.target_n_samp     = target_n_samp;
     params.steps             = steps;
+    params.sampler           = params_sampler;
+    params.controls          = controls;
+    if (!latch_loss.empty())
+        for (auto& gs : latch_guides) gs.loss_override = latch_loss;
+    params.latch_guides      = latch_guides;
+    params.latch_rho         = latch_rho;
+    params.latch_mu          = latch_mu;
+    params.latch_gamma       = latch_gamma;
+    params.latch_n_iter      = latch_n_iter;
+    params.latch_softclip    = latch_softclip;
     const uint64_t seed_resolved = sa3::pick_seed(seed);   // -1 => random
     params.seed              = seed_resolved;
     params.rng               = rng;

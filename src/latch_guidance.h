@@ -1,0 +1,180 @@
+// latch_guidance.h -- host-side LatCH guidance criteria (fp32) & TFG step helpers.
+//
+// Exact C++ counterparts of stable_audio_3/inference/latch_guided.py:_make_latch_criterion:
+//   - mse
+//   - smooth_l1 (Huber beta)
+//   - scalar_pooled
+//   - self_modulated (activity-gated steering via stopgrad(pred))
+//   - cosine (for 12-ch / 384-ch chroma heads)
+//   - cosine_self_modulated (activity-gated chroma cosine)
+//
+// Target curves enter via the rate-agnostic [-1, 1] contract in control_signal.h:
+// callers pass N samples spanning [0, 1] of clip duration (N=1 constant), resampled to T
+// and mapped to the head's standardized domain using the GGUF's metadata.
+#pragma once
+
+#include "control_signal.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+
+namespace sa3::latch_guide {
+
+// Compute scalar loss and exact analytical upstream gradient dL/dpred (same shape as pred).
+// Layout: [C, T] flattened as idx = t*C + c (ggml ne = [C, T], channel fastest).
+inline float criterion_and_grad(const std::string& loss_type,
+                                const std::vector<float>& pred,
+                                const std::vector<float>& target,
+                                int C, int T, float beta,
+                                std::vector<float>& grad_out) {
+    const size_t N = pred.size();
+    grad_out.assign(N, 0.0f);
+    if (N == 0 || target.size() != N) return 0.0f;
+    const float inv_N = 1.0f / (float)N;
+
+    if (loss_type == "mse") {
+        double loss = 0.0;
+        for (size_t i = 0; i < N; i++) {
+            const float d = pred[i] - target[i];
+            loss += (double)(d * d);
+            grad_out[i] = 2.0f * d * inv_N;
+        }
+        return (float)(loss * (double)inv_N);
+    }
+
+    if (loss_type == "smooth_l1") {
+        const float b = (beta > 0.0f) ? beta : 1.0f;
+        double loss = 0.0;
+        for (size_t i = 0; i < N; i++) {
+            const float d = pred[i] - target[i];
+            const float ad = std::fabs(d);
+            if (ad < b) {
+                loss += 0.5 * (double)(d * d) / (double)b;
+                grad_out[i] = (d / b) * inv_N;
+            } else {
+                loss += (double)(ad - 0.5f * b);
+                grad_out[i] = ((d >= 0.0f) ? 1.0f : -1.0f) * inv_N;
+            }
+        }
+        return (float)(loss * (double)inv_N);
+    }
+
+    if (loss_type == "scalar_pooled") {
+        // Match time-pooled mean per channel: mse(mean_t(pred), mean_t(target)).
+        const float inv_T = 1.0f / (float)std::max(1, T);
+        const float inv_C = 1.0f / (float)std::max(1, C);
+        double loss = 0.0;
+        for (int c = 0; c < C; c++) {
+            double mp = 0.0, mt = 0.0;
+            for (int t = 0; t < T; t++) {
+                mp += pred[(size_t)t * (size_t)C + (size_t)c];
+                mt += target[(size_t)t * (size_t)C + (size_t)c];
+            }
+            mp *= inv_T; mt *= inv_T;
+            const float d = (float)(mp - mt);
+            loss += (double)(d * d);
+            const float g = 2.0f * d * inv_C * inv_T;
+            for (int t = 0; t < T; t++) grad_out[(size_t)t * (size_t)C + (size_t)c] = g;
+        }
+        return (float)(loss * (double)inv_C);
+    }
+
+    if (loss_type == "self_modulated") {
+        // Activity-gated steering: dyn_target = stopgrad(pred) + w * (mean(target) - mean(pred)).
+        const float inv_T = 1.0f / (float)std::max(1, T);
+        std::vector<float> dyn_target(N);
+        for (int c = 0; c < C; c++) {
+            double mp = 0.0, mt = 0.0;
+            for (int t = 0; t < T; t++) {
+                mp += pred[(size_t)t * (size_t)C + (size_t)c];
+                mt += target[(size_t)t * (size_t)C + (size_t)c];
+            }
+            const float mu = (float)(mp * inv_T);
+            const float mu_t = (float)(mt * inv_T);
+            double var = 0.0;
+            for (int t = 0; t < T; t++) {
+                const float d = pred[(size_t)t * (size_t)C + (size_t)c] - mu;
+                var += (double)(d * d);
+            }
+            const float sd = std::max(0.25f, std::sqrt((float)(var * inv_T)));
+            double wsum = 0.0;
+            std::vector<float> w((size_t)T);
+            for (int t = 0; t < T; t++) {
+                const float p = pred[(size_t)t * (size_t)C + (size_t)c];
+                w[(size_t)t] = 1.0f / (1.0f + std::exp(-(p - mu) / sd));
+                wsum += w[(size_t)t];
+            }
+            const float wmean = std::max(1e-6f, (float)(wsum * inv_T));
+            const float delta = mu_t - mu;
+            for (int t = 0; t < T; t++) {
+                const size_t idx = (size_t)t * (size_t)C + (size_t)c;
+                dyn_target[idx] = pred[idx] + (w[(size_t)t] / wmean) * delta;
+            }
+        }
+        return criterion_and_grad("smooth_l1", pred, dyn_target, C, T, beta, grad_out);
+    }
+
+    if (loss_type == "cosine" || loss_type == "cosine_self_modulated") {
+        const bool sm = (loss_type == "cosine_self_modulated");
+        std::vector<float> pn((size_t)T, 0.0f), w((size_t)T, 1.0f);
+        double wsum = 0.0;
+        for (int t = 0; t < T; t++) {
+            double s = 0.0;
+            for (int c = 0; c < C; c++) {
+                const float v = pred[(size_t)t * (size_t)C + (size_t)c];
+                s += (double)(v * v);
+            }
+            pn[(size_t)t] = std::sqrt((float)s);
+            if (sm) { w[(size_t)t] = pn[(size_t)t]; wsum += pn[(size_t)t]; }
+        }
+        if (sm) {
+            const float wm = std::max(1e-6f, (float)(wsum / (double)std::max(1, T)));
+            for (int t = 0; t < T; t++) w[(size_t)t] /= wm;
+        }
+        const float inv_T = 1.0f / (float)std::max(1, T);
+        double loss = 0.0;
+        for (int t = 0; t < T; t++) {
+            const size_t base = (size_t)t * (size_t)C;
+            double tn_sq = 0.0, dot = 0.0;
+            for (int c = 0; c < C; c++) {
+                tn_sq += (double)(target[base + c] * target[base + c]);
+                dot   += (double)(pred[base + c] * target[base + c]);
+            }
+            const float p_n = pn[(size_t)t] + 1e-8f;
+            const float t_n = std::sqrt((float)tn_sq) + 1e-8f;
+            const float cos_val = (float)dot / (p_n * t_n);
+            const float wt = w[(size_t)t] * inv_T;
+            loss += (double)w[(size_t)t] * (double)(1.0f - cos_val);
+            // d/dp (1 - p.t/(|p||t|)) = -(t/|t| - cos * p/|p|) / |p|
+            for (int c = 0; c < C; c++) {
+                const float th = target[base + c] / t_n;
+                const float ph = pred[base + c] / p_n;
+                grad_out[base + c] = -wt * (th - cos_val * ph) / p_n;
+            }
+        }
+        return (float)(loss * (double)inv_T);
+    }
+
+    // Fallback: MSE
+    return criterion_and_grad("mse", pred, target, C, T, beta, grad_out);
+}
+
+// Soft clip a guidance step vector relative to ||x|| (matches latch_guided.py:_soft_clip_step).
+inline void soft_clip_step(std::vector<float>& step, const std::vector<float>& x, float max_ratio) {
+    if (max_ratio <= 0.0f) return;
+    double sn = 0.0, xn = 0.0;
+    for (size_t i = 0; i < step.size(); i++) {
+        sn += (double)(step[i] * step[i]);
+        xn += (double)(x[i] * x[i]);
+    }
+    const float s_norm = std::sqrt((float)sn);
+    const float cap = max_ratio * std::sqrt((float)xn);
+    if (s_norm > cap && s_norm > 1e-12f) {
+        const float k = cap / s_norm;
+        for (float& v : step) v *= k;
+    }
+}
+
+} // namespace sa3::latch_guide

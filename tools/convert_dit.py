@@ -115,6 +115,10 @@ def main():
     w.add_float32("dit.time_min_freq", 0.5)
     w.add_float32("dit.time_max_freq", 10000.0)
     w.add_bool("dit.training_base", args.training_base)
+    raw_cfg = json.loads(Path(args.config).read_text())
+    obj = raw_cfg.get("model", {}).get("diffusion", {}).get("objective") or raw_cfg.get("training", {}).get("diffusion_objective")
+    if obj:
+        w.add_string("dit.objective", str(obj))
 
     n, skip, nparams = 0, 0, 0
     with safe_open(args.src, framework="numpy") as f:

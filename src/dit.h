@@ -6,6 +6,7 @@
 // Timestep ExpoFourierFeatures are computed host-side and passed as `t_feat`.
 #pragma once
 
+#include "control_adapter.h"
 #include "ggml.h"
 #include "gguf_model.h"
 #include "nn.h"
@@ -189,7 +190,7 @@ inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::
                               ggml_tensor* local_cond = nullptr, const DitLora* dl = nullptr,
                               bool autodiff_safe = false, const DitEnv* env = nullptr,
                               ggml_tensor* gcond0 = nullptr, ggml_tensor* context0 = nullptr,
-                              ggml_tensor* self_mask = nullptr) {
+                              ggml_tensor* self_mask = nullptr, const DitControl* ctrl = nullptr) {
     const int dim = c.dim, hd = c.head_dim, nh = c.heads;
     const int64_t S = x->ne[1];
     const float scale = 1.0f / sqrtf((float)hd);
@@ -283,6 +284,22 @@ inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::
     if (env) {   // attention is not linear in the adapter: run base and adapted, mix per token
         ggml_tensor* oc0 = cross_attn(context0, nullptr);
         oc = ggml_add(ctx, oc0, ggml_mul(ctx, ggml_sub(ctx, oc, oc0), eS));
+    }
+    if (ctrl && ctrl->active && ctrl->W && ctrl->tokens && ctrl->gain != 0.0f) {
+        // Decoupled cross-attention control branch (matches sa3_control/adapters.py):
+        // reuses base cross.q (first half if differential) + cross.q_norm + cross.k_norm,
+        // runs standard (non-differential) SDPA against ctrl->tokens [control_dim, T_ctrl].
+        const std::string cp = "ctrl." + p.substr(4);   // "dit.<l>." -> "ctrl.<l>."
+        const int64_t Tctrl = ctrl->tokens->ne[1];
+        ggml_tensor* qf_c = dit_lin(ctx, W, p+"cross.q.weight", hc, nullptr, dl);
+        ggml_tensor* cq_c = qknorm(heads(sl(qf_c, 0), S), p+"cross.q_norm.gamma");
+        ggml_tensor* fk   = ggml_mul_mat(ctx, ctrl->W->get(cp+"to_k.weight"), ctrl->tokens);
+        ggml_tensor* fv   = ggml_mul_mat(ctx, ctrl->W->get(cp+"to_v.weight"), ctrl->tokens);
+        ggml_tensor* ck_c = qknorm(heads(fk, Tctrl), p+"cross.k_norm.gamma");
+        ggml_tensor* cv_c = heads(fv, Tctrl);
+        ggml_tensor* o_ctrl = single_attn(toAttn(cq_c), toAttn(ck_c), toAttn(cv_c), nullptr);
+        o_ctrl = ggml_mul_mat(ctx, ctrl->W->get(cp+"to_out.weight"), o_ctrl);
+        oc = ggml_add(ctx, oc, ggml_scale(ctx, o_ctrl, ctrl->gain));
     }
     x = ggml_add(ctx, autodiff_safe ? ggml_cont(ctx, x) : x, oc);
 
@@ -382,13 +399,13 @@ inline ggml_tensor* dit_forward(ggml_context* ctx, const GgufModel& W, ggml_tens
                                 ggml_tensor* pos, ggml_tensor* ones, const DitConfig& c,
                                 ggml_tensor* local_cond = nullptr, const DitLora* dl = nullptr,
                                 bool autodiff_safe = false, const DitEnv* env = nullptr,
-                                ggml_tensor* self_mask = nullptr) {
+                                ggml_tensor* self_mask = nullptr, const DitControl* ctrl = nullptr) {
     if (!dl) env = nullptr;   // nothing to automate
     DitHeadOut h = dit_head(ctx, W, x_in, t_feat, cross, glob, c, dl, autodiff_safe, env);
     ggml_tensor* x = h.x0;
     for (int l = 0; l < c.depth; l++)
         x = dit_block(ctx, W, "dit." + std::to_string(l) + ".", x, h.context, h.gcond, pos, ones, c,
-                      local_cond, dl, autodiff_safe, env, h.gcond0, h.context0, self_mask);
+                      local_cond, dl, autodiff_safe, env, h.gcond0, h.context0, self_mask, ctrl);
     return dit_tail(ctx, W, x, c, dl, autodiff_safe, env);
 }
 
