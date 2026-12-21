@@ -844,8 +844,8 @@ struct GenParams {
         bool raw_units = false;
     };
     std::vector<LatchGuideSpec> latch_guides;
-    float latch_rho = 1.0f;          // variance guidance gain (matches Python latch_guided.py default)
-    float latch_mu  = 1.0f;          // mean guidance gain (matches Python latch_guided.py default)
+    float latch_rho = -1.0f;         // <0 = auto from first head's latch.default_gain (e.g. 512 for medium)
+    float latch_mu  = -1.0f;         // <0 = auto from first head's latch.default_gain (0 = disabled)
     float latch_gamma = 0.3f;        // noise aug std at t=0
     int   latch_n_iter = 4;          // mean guidance iterations per step
     float latch_softclip = 0.0f;     // max relative step size (0 = off)
@@ -2116,8 +2116,14 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             latches.push_back(std::move(al));
         }
     }
-    const float latch_rho = (params.latch_rho > 0.0f) ? params.latch_rho : 0.0f;
-    const float latch_mu  = (params.latch_mu  > 0.0f) ? params.latch_mu  : 0.0f;
+    const float auto_gain = latches.empty() ? 0.0f : latches[0].runner->cfg.default_gain;
+    const float latch_rho = (params.latch_rho < 0.0f) ? auto_gain : params.latch_rho;
+    const float latch_mu  = (params.latch_mu  < 0.0f) ? auto_gain : params.latch_mu;
+    if (!latches.empty()) {
+        printf("latch: guidance rho=%.3f%s mu=%.3f%s (per-guide weight is relative)\n",
+               latch_rho, (params.latch_rho < 0.0f ? " [auto]" : ""),
+               latch_mu,  (params.latch_mu  < 0.0f ? " [auto]" : ""));
+    }
     std::vector<float> l_pred, l_up, l_gx, l_gsum, l_z0, l_zin, l_vguided;
     std::mt19937 latch_rng((uint32_t)(params.seed ^ 0x9e3779b9u));
     std::normal_distribution<float> latch_nd(0.0f, 1.0f);

@@ -40,6 +40,7 @@ struct LatchConfig {
     int head_dim = 64;
     int mlp_dim = 2048;
     int freq_dim = 256;
+    float default_gain = 512.0f;   // auto rho/mu when unset (matches eval/head_meta.py; 512 for medium heads)
     control::ControlNorm norm;
 
     static LatchConfig from(const GgufModel& m) {
@@ -80,6 +81,7 @@ struct LatchConfig {
         const float def_max = c.norm.standardized ? (c.norm.raw_mean + 2.0f * c.norm.raw_std) :  1.0f;
         c.norm.norm_min     = get_f32("latch.norm_min", def_min);
         c.norm.norm_max     = get_f32("latch.norm_max", def_max);
+        c.default_gain      = get_f32("latch.default_gain", 512.0f);
         return c;
     }
 };

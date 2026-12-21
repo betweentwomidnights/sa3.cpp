@@ -15,7 +15,8 @@ import torch
 from safetensors.torch import save_file
 
 
-def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None, allow_unsafe_pickle=False):
+def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None,
+                 default_gain=512.0, allow_unsafe_pickle=False):
     data = torch.load(checkpoint, map_location="cpu", weights_only=not allow_unsafe_pickle)
     if not isinstance(data, dict):
         raise ValueError("checkpoint must be a dict containing 'state_dict'")
@@ -56,6 +57,7 @@ def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None, al
         "std_std": std_std,
         "norm_min": float(norm_min),
         "norm_max": float(norm_max),
+        "default_gain": float(default_gain),
     }
 
     flat = {}
@@ -88,9 +90,12 @@ def main():
     ap.add_argument("--norm-min", type=float, default=None)
     ap.add_argument("--norm-max", type=float, default=None)
     ap.add_argument("--unit", default=None)
+    ap.add_argument("--default-gain", type=float, default=512.0,
+                    help="default auto rho/mu guidance gain (matches eval/head_meta.py; 512 for medium heads)")
     ap.add_argument("--allow-unsafe-pickle", action="store_true")
     args = ap.parse_args()
-    n, cfg = export_latch(args.ckpt, args.out, args.norm_min, args.norm_max, args.unit, args.allow_unsafe_pickle)
+    n, cfg = export_latch(args.ckpt, args.out, args.norm_min, args.norm_max, args.unit,
+                          args.default_gain, args.allow_unsafe_pickle)
     print(f"exported {n} tensors -> {args.out}.safetensors / .json  feat={cfg['feature_name']} "
           f"d={cfg['dim']} depth={cfg['depth']} out={cfg['out_channels']} t_inj={cfg['t_injection']}")
 

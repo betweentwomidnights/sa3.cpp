@@ -14,6 +14,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--in", dest="inp", required=True, help="basename of exported .safetensors/.json")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--default-gain", type=float, default=None,
+                    help="override latch.default_gain metadata (default: JSON value or 512.0)")
     ap.add_argument("--f32", action="store_true", help="store all weights in F32 (default: F16 matrices, F32 biases/norms)")
     args = ap.parse_args()
 
@@ -41,6 +43,8 @@ def main():
     w.add_float32("latch.std_std", float(cfg.get("std_std", 1.0)))
     w.add_float32("latch.norm_min", float(cfg.get("norm_min", -1.0)))
     w.add_float32("latch.norm_max", float(cfg.get("norm_max", 1.0)))
+    default_gain = args.default_gain if args.default_gain is not None else float(cfg.get("default_gain", 512.0))
+    w.add_float32("latch.default_gain", float(default_gain))
 
     n_written = 0
     for k, arr in sorted(sd.items()):
