@@ -82,6 +82,64 @@ class Server:
         self.log.close()
 
 
+def latent_ops(srv, work, render, z):
+    """latent_in, regenerate, hold_depth, sigmas, decode: the render works on a given latent."""
+    T = z.shape[1]
+    base = {**render, "conditioning_seconds_total": 3.0, "latent_out": "o.npy", "decode": False}
+
+    def run(**over):
+        done = srv.job("/generate", {**base, **over})
+        assert done["status"] == "completed", (over, done)
+        assert "audio_data" not in done and not done.get("audio_file"), "decode: false still made audio"
+        out = np.load(work / "o.npy")
+        assert out.shape == (256, T) and np.isfinite(out).all(), out.shape
+        return out
+
+    def off(a, b, frames=slice(None)):
+        return float(np.linalg.norm(a[:, frames] - b[:, frames]) / np.linalg.norm(b[:, frames]))
+
+    plain = run()
+    assert np.array_equal(plain, z), "decode: false must not change the latent"
+    src = {"latent_in": "g.npy"}
+    low, high = run(**src, init_noise_level=0.2, seed=8), run(**src, init_noise_level=0.9, seed=8)
+    assert off(low, z) < 0.5 * off(high, z), (off(low, z), off(high, z))
+
+    # hold: tools/latent_replay.py compares it with PyTorch; here, that it acts per frame. The last step still takes
+    # the model's estimate, as in PyTorch, and the caller splices the held frames back.
+    level = {"init_noise_level": 0.9, "seed": 8}
+    half = run(**src, **level, hold_depth=[0.0] * (T // 2) + [0.9] * (T - T // 2))
+    first, second = slice(0, T // 2), slice(T // 2 + 4, T)
+    assert off(half, z, first) < 0.8 * off(high, z, first) and off(half, high, first) > off(half, high, second), \
+        ("hold is not per frame", off(half, z, first), off(high, z, first))
+    assert np.array_equal(run(**src, **level, hold_depth=[1.0] * T), high)
+
+    # regenerate: two windows; the kept part follows the source, the windows do not
+    windows = [[20, 40], [60, 98]]
+    inp = run(**src, seed=8, regenerate=windows)
+    assert off(inp, z, slice(0, 16)) < 0.6 * off(inp, z, slice(22, 38)), (off(inp, z, slice(0, 16)), off(inp, z, slice(22, 38)))
+    assert not np.array_equal(inp, run(**src, seed=8, regenerate=[[20, 40]])), "only the first window counts"
+    short = z[:, :50]
+    np.save(work / "short.npy", short)
+    run(latent_in="short.npy", seed=8, regenerate=[[50, 98]])
+
+    lin = [1.0, 0.75, 0.5, 0.25, 0.0]
+    assert off(run(sigmas=lin), z) > 1e-3
+    for bad, named in (({"regenerate": [[1, 2]]}, "latent_in"), ({"hold_depth": [0.5] * T}, "latent_in"),
+                       ({**src, "regenerate": [[5, 5]]}, "regenerate"), ({**src, "regenerate": [[-1, 5]]}, "regenerate"),
+                       ({**src, "regenerate": [[1, 2]], "hold_depth": [0.5] * T}, "hold_depth"),
+                       ({**src, "hold_depth": ["x"]}, "hold_depth"), ({"latent_in": "no.npy"}, "no.npy"),
+                       ({"sigmas": lin[:-1]}, "sigmas"), ({"sigmas": [1, .5, .6, .1, 0]}, "sigmas"),
+                       ({"sigmas": [1, .5, .4, .1, .05]}, "sigmas"), ({"decode": 0}, "decode"),
+                       ({"decode": False, "latent_out": None}, "latent_out"), ({"decode": False, "audio_out": "p.npy"}, "audio_out"),
+                       ({**src, "latent_out": "g.npy"}, "overwrite")):
+        status, reply = srv.call("POST", "/generate", {**base, **bad})
+        assert status == 400 and named in reply.get("error", ""), (bad, status, reply)
+    done = srv.job("/generate", {**base, **src, "init_noise_level": 0.5, "hold_depth": [0.5] * (T - 1)})
+    assert done["status"] == "failed" and "hold_depth" in done["error"], done
+    print(f"latent in: re-noise 0.2 / 0.9 moves it {off(low, z):.2f} / {off(high, z):.2f}, "
+          f"inpaint keeps {off(inp, z, slice(0, 16)):.2f} and changes {off(inp, z, slice(22, 38)):.2f}")
+
+
 def main() -> int:
     if not MODELS:
         print("skipped: set SA3_TEST_MODELS")
@@ -113,6 +171,8 @@ def main() -> int:
         cos = float((e * z).sum() / (np.linalg.norm(e) * np.linalg.norm(z)))
         assert e.shape == z.shape and cos > 0.8, (e.shape, cos)
         print(f"/encode: cosine {cos:.3f}")
+
+        latent_ops(srv, work, render, z)
 
         # names, never paths
         for path, body in (("/generate", {**render, "latent_out": "../x.npy"}),

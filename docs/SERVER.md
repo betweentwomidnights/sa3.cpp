@@ -203,6 +203,22 @@ Without `--work-dir` these fields and routes answer 400.
 `/decode` and `/encode` use only the autoencoder, apply no loudness processing, and are polled like a
 render. A file with the wrong shape or a NaN fails the job and writes nothing.
 
+## starting from a latent (`latent_in`)
+
+`/generate` can start from a latent in the work folder. The length and conditioning are those of a text render
+(`duration`, `duration_padding_sec`, `conditioning_seconds_total`); the latent is zero-padded or cropped to it.
+
+- `latent_in` alone re-noises it to `init_noise_level`.
+- `regenerate: [[from, to), ...]` inpaints those latent frames (one is 4096 samples) and conditions on the rest.
+- `hold_depth: [...]`, one value from 0 to 1 per canvas frame, releases frames one by one while re-noising: a frame
+  follows its source until the noise level has fallen to its depth. `latent_sample_size` in the poll reply is the
+  number of canvas frames.
+- `sigmas: [...]`, `steps` + 1 values that never rise and end at 0, replaces the noise schedule. It must start at 1,
+  or at `init_noise_level` when re-noising. It works for plain renders too.
+- `decode: false` stops at the latent; `latent_out` is then required.
+
+Fields that contradict each other are refused.
+
 ## choosing the DiT (`--dit`)
 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how

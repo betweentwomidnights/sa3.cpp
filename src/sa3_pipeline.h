@@ -853,6 +853,17 @@ struct GenParams {
     // Matches the official SA3 default (6.0). 0 lets the model "end" the piece (silence/fade tail);
     // >0 leaves room so the kept region has no ending — the basis for continuation / loop generation.
     float duration_padding_sec = 6.0f;
+    // Starting from a latent instead of audio (time-major [T][C], zero-padded or cropped to the canvas). The
+    // length and conditioning stay those of a text render. Without `regenerate` it is re-noised to
+    // init_noise_level; with it, those latent frames [from, to) are inpainted and the rest is conditioning.
+    std::vector<float> latent_in;
+    std::vector<std::pair<int, int>> regenerate;
+    // Per-frame release for a re-noised latent: a frame follows its source, noised to the current sigma, until
+    // sigma has fallen to its depth. One value per canvas frame.
+    std::vector<float> hold_depth;
+    // The noise schedule itself, steps + 1 values from the starting level down to 0. Empty: the model's own.
+    std::vector<float> sigmas;
+    bool decode = true;             // false: stop at the latent, GenResult::samples stays empty
     int target_n_samp = 0;          // optional exact final sample count; 0 = frames*4096
     // Optional conditioning/schedule length independent of the final crop.
     // Zero keeps the historical length resolution. Hosts that generate a
@@ -1756,7 +1767,20 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         fprintf(stderr, "[sa3] SAME-L %s flash attention enabled: F16 band mask %.1f MiB\n",
                 same_l_flash_mode == 2 ? "local" : "full", mask_mib);
     }
-    const float sigma_max = (has_init && !inpaint) ? init_noise_level : 1.0f;
+    const bool from_latent = !params.latent_in.empty(), renoise_latent = from_latent && params.regenerate.empty();
+    if (from_latent && (has_init || inpaint))
+        throw std::invalid_argument("latent_in cannot be combined with init audio");
+    if (!from_latent && (!params.regenerate.empty() || !params.hold_depth.empty()))
+        throw std::invalid_argument("regenerate and hold_depth need latent_in");
+    if (from_latent && params.latent_in.size() % (size_t)dc.io != 0)
+        throw std::invalid_argument("latent_in is not a whole number of latent frames");
+    if (!params.regenerate.empty() && (dc.local_dim <= 0 || !params.hold_depth.empty()))
+        throw std::invalid_argument(dc.local_dim <= 0 ? "this model cannot inpaint (dit.local_dim is 0)"
+                                                      : "regenerate and hold_depth cannot be combined");
+    if (!params.hold_depth.empty() && params.hold_depth.size() != (size_t)T)
+        throw std::invalid_argument("hold_depth has " + std::to_string(params.hold_depth.size())
+                                    + " values, this render has " + std::to_string(T) + " latent frames");
+    const float sigma_max = ((has_init && !inpaint) || renoise_latent) ? init_noise_level : 1.0f;
     if (inpaint && (!has_init || dc.local_dim <= 0))
         throw std::runtime_error("inpaint needs init audio + a DiT with local-cond weights (dit.local_dim>0)");
 
@@ -1903,6 +1927,11 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     std::vector<float> sigmas = sa3::make_sa3_schedule(steps, sigma_max, schedule_frames,
                                                        dist_shift, ds_p1, ds_p2, ds_p3, ds_p4,
                                                        params.legacy_schedule);
+    if (!params.sigmas.empty()) {
+        if (params.sigmas.size() != (size_t)steps + 1 || std::fabs(params.sigmas[0] - sigma_max) > 1e-4f)
+            throw std::invalid_argument("sigmas must be steps + 1 values starting at the render's noise level");
+        sigmas = params.sigmas;
+    }
 
     // ---------- audio2audio: encode init audio -> latent z_init [latent, T] ----------
     // ---------- automation lanes ----------
@@ -1978,6 +2007,11 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         std::copy(zenc.begin(), zenc.end(), z_init.begin());
     }
 
+    if (from_latent) {
+        z_init.assign((size_t)N, 0.0f);
+        std::copy_n(params.latent_in.begin(), std::min(params.latent_in.size(), (size_t)N), z_init.begin());
+    }
+
     if (sampler != sampling::Sampler::PingPong)
         printf("sampler: %s\n", sampling::sampler_name(sampler));
 
@@ -2009,8 +2043,22 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         sa3::sampling::rf_impose_prefix(host_x.data(), z_init.data(), prefix_noise.data(),
                                         prefix_noise.size(), sigmas.front());
     }
-    if (has_init && !inpaint)
+    if ((has_init && !inpaint) || renoise_latent)
         for (int j = 0; j < N; j++) host_x[j] = z_init[j]*(1.0f - sigma_max) + host_x[j]*sigma_max;
+    // Held frames follow one fixed noise of their own, as stable_audio_3's hold callback does.
+    std::vector<float> hold_noise;
+    if (!params.hold_depth.empty()) {
+        hold_noise.resize((size_t)N);
+        sa3::Rng(seed ^ 0x5bd1e995u).fill_normal(hold_noise.data(), hold_noise.size());
+        parity.put("hold_noise.f32", hold_noise.data(), hold_noise.size());
+    }
+    auto hold = [&](float t) {
+        for (size_t f = 0; f < params.hold_depth.size(); f++) {
+            if (params.hold_depth[f] >= t) continue;
+            for (size_t j = f * (size_t)dc.io; j < (f + 1) * (size_t)dc.io; j++)
+                host_x[j] = (1.0f - t) * z_init[j] + t * hold_noise[j];
+        }
+    };
     parity.put("noise0.f32", host_x.data(), host_x.size());
     parity.put("sigmas.f32", sigmas.data(), sigmas.size());
 
@@ -2027,6 +2075,18 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
         printf("inpaint: regenerating frames [%d,%d) of %d (%.2f-%.2fs), keeping the rest\n",
                f0, f1, T, f0 * (float)ds / 44100.0f, f1 * (float)ds / 44100.0f);
+    } else if (!params.regenerate.empty()) {
+        localb.assign((size_t)dc.local_dim * T, 0.0f);
+        std::vector<char> redo((size_t)T, 0);
+        for (const auto& [from, to] : params.regenerate)
+            for (int t = std::max(0, from); t < std::min(T, to); t++) redo[(size_t)t] = 1;
+        for (int t = 0; t < T; t++) {
+            if (redo[(size_t)t]) continue;
+            localb[(size_t)t * dc.local_dim] = 1.0f;
+            std::copy_n(&z_init[(size_t)t * dc.io], dc.io, &localb[(size_t)t * dc.local_dim + 1]);
+        }
+        printf("inpaint: regenerating %d of %d latent frames in %zu window(s)\n",
+               (int)std::count(redo.begin(), redo.end(), 1), T, params.regenerate.size());
     } else if (dc.local_dim > 0 && !(getenv("SA3_LOCAL_ZEROS") && !strcmp(getenv("SA3_LOCAL_ZEROS"), "0"))) {
         // Run the local-cond block on an all-zero [mask | masked_input] (mask 0 = "generate
         // everything"), as stable_audio_3's generate() always does when nothing is inpainted. Zero
@@ -2037,6 +2097,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         // for A/B against older output.
         localb.assign((size_t)dc.local_dim * T, 0.0f);
     }
+
+    parity.put("local.f32", localb.data(), localb.size());
 
     // Free T5 (and AE if it was loaded for init audio) before DiT sampling.
     // DiT needs ~3.0 GB; with T5 (~1.2 GB) and/or AE (~1.6 GB) also resident,
@@ -2376,9 +2438,14 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
         parity.put("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
         parity.put("step" + std::to_string(i) + "_v.f32", v_use, (size_t)N);
+        // Kept frames are re-noised as each reference sampler does: on the x the ODE step starts from,
+        // but after ping-pong's re-noising.
+        const bool pingpong = sampler == sampling::Sampler::PingPong;
+        if (!pingpong) hold(tcur);
         sampling::rf_sampler_step(sampler, host_x.data(), v_use,
                                   noise_steps ? stepnoise.data() + (size_t)i*N : nullptr,
                                   (size_t)N, tcur, tnext, dpmpp);
+        if (pingpong) hold(tnext);
         if (params.fixed_prefix)
             sa3::sampling::rf_impose_prefix(host_x.data(), z_init.data(), prefix_noise.data(),
                                             prefix_noise.size(), tnext);
@@ -2403,6 +2470,29 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     if (dit_cancelled)
         throw_cancelled_after_frugal_cleanup();
 
+    auto set_residency = [&]() {
+        if (!keep_models) {
+            AE.free(); ae_applied_.clear();
+            if (CD_) CD_->free();
+            nets_resident_ = false;      // frugal: free everything -> reload next call
+        } else {
+            nets_resident_ = true;       // resident: keep for next call, destructor frees
+        }
+    };
+    if (!params.decode) {
+        set_residency();
+        GenResult r;
+        r.sample_rate = 44100;
+        r.latent_sample_size = T;
+        r.conditioning_seconds_total = conditioned_secs;
+        r.conditioning_latent_frames = schedule_frames;
+        r.latent = std::move(host_x);
+        r.latent_channels = dc.io;
+        r.loudness = make_loudness_meta(params.loudness);
+        if (params.on_progress) params.on_progress({"done", steps, steps, 1.0f});
+        return r;
+    }
+
     // Load SAME for decode. DiT was freed above when !keep_models, freeing ~3.0 GB for
     // SAME's ~1.6 GB. For keep_models=true, AE is already resident from the init-encode
     // phase or the prior generate() call.
@@ -2424,13 +2514,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                                           {params.should_cancel, params.on_progress, release_all_for_frugal_cancel},
                                           n_ch, n_samp);
 
-    if (!keep_models) {
-        AE.free(); ae_applied_.clear();
-        if (CD_) CD_->free();
-        nets_resident_ = false;      // frugal: free everything -> reload next call
-    } else {
-        nets_resident_ = true;       // resident: keep for next call, destructor frees
-    }
+    set_residency();
 
     // truncate the padded canvas back to the requested length (planar -> compact each channel)
     int out_n_samp = has_init && !inpaint ? init_src_n : eff_frames * sc.patch_size * sc.output_seg;
