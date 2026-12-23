@@ -95,6 +95,7 @@ int main(int argc, char** argv) {
     std::string dist_shift = "LogSNR";                  // schedule warp: LogSNR|Flux|Full|None
     bool legacy_schedule = false;
     float ds_p1 = 2000.0f, ds_p2 = -6.2f, ds_p3 = 0.0f, ds_p4 = 2.0f;   // LogSNR defaults (per-type, see --dist-shift)
+    bool padding_mask = false;                          // mask the padded canvas tail, as stable_audio_3 does without LatCH
     float duration_padding_sec = 6.0f;                  // text2music schedule headroom (0 = let the model end the piece)
     std::string negative_prompt;                        // CFG negative prompt (only used when cfg_scale != 1)
     float cfg_scale = 1.0f, cfg_rescale = 0.0f, apg_scale = 1.0f, cfg_norm_threshold = 0.0f;
@@ -261,6 +262,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (!strcmp(argv[i], "--duration-padding") && i+1 < argc) duration_padding_sec = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--padding-mask")) padding_mask = true;
         else if (!strcmp(argv[i], "--negative-prompt") && i+1 < argc) negative_prompt = argv[++i];
         else if (!strcmp(argv[i], "--cfg-scale") && i+1 < argc) cfg_scale = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--cfg-rescale") && i+1 < argc) cfg_rescale = (float)atof(argv[++i]);
@@ -376,7 +378,7 @@ int main(int argc, char** argv) {
                         "                     [--lora-envelope SEC:AMT,SEC:AMT... [--lora-envelope-mode velocity|layer]]\n"
                         "                     [--lane NAME[+NAME...] --lane-envelope SEC:AMT,... [--lane-strength S] [--lane-prompt \"...\"] [--lane-layer-filter INDEX PATTERNS]...]...\n"
                         "                     [--lane-isolation B [--lane-isolation-until SIGMA]] [--lane-average-until SIGMA] [--duration SEC | --frames N] [--steps N] [--threads N] [--seed S] [--rng mt19937|torch-cuda [--rng-cuda-blocks N]]\n"
-                        "                     [--dist-shift LogSNR|Flux|Full|None [--dist-shift-params p1,p2,p3,p4]] [--legacy-schedule] [--duration-padding SEC]\n"
+                        "                     [--dist-shift LogSNR|Flux|Full|None [--dist-shift-params p1,p2,p3,p4]] [--legacy-schedule] [--duration-padding SEC] [--padding-mask]\n"
                         "                     [--cfg-scale S [--negative-prompt \"...\"] [--cfg-rescale R] [--cfg-interval min,max] [--apg-scale A] [--cfg-norm-threshold T]] [--out song.wav]\n"
                         "                     continuation splice (with --init + --inpaint-start): [--no-splice] [--mask-overlap SEC] [--splice-xfade SEC] [--no-splice-gain-match]\n");
         return 1;
@@ -468,6 +470,7 @@ int main(int argc, char** argv) {
     params.legacy_schedule   = legacy_schedule;
     params.ds_p1 = ds_p1; params.ds_p2 = ds_p2; params.ds_p3 = ds_p3; params.ds_p4 = ds_p4;
     params.duration_padding_sec = duration_padding_sec;
+    params.padding_mask = padding_mask;
     params.negative_prompt   = negative_prompt;
     params.cfg_scale = cfg_scale; params.cfg_rescale = cfg_rescale; params.apg_scale = apg_scale;
     params.cfg_norm_threshold = cfg_norm_threshold;

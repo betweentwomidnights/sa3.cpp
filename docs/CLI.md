@@ -106,6 +106,12 @@ The server accepts `"legacy_schedule": true`, and libsa3 V1 has the optional
 `legacy_schedule` request field. This changes the schedule; transform canvas
 padding and output length keep the same behavior.
 
+`--padding-mask` leaves the last 0 to 2 frames of the padded canvas out of
+self-attention, the feed-forward layers and the guidance projection, as
+stable_audio_3 does when `flash_attn` is installed. Without `flash_attn` it
+masks differently, and its LatCH-guided renders use no mask at all, so leave
+this off to compare with those. Off by default.
+
 ## Configuration
 
 The tools read a `.env` in the working directory; see [`.env.example`](../.env.example).

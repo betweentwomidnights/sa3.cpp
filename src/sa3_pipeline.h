@@ -163,6 +163,16 @@ inline int text2music_canvas_frames(float seconds_total, float padding_sec, int 
     return (int)((frames + 1) / 2 * 2);
 }
 
+// How many latent frames stable_audio_3's padding mask keeps (inference/sampling.py): the
+// conditioned length plus the headroom, each turned into frames on its own, capped at the canvas.
+// The canvas is rounded up as one length and to an even count, so 0 to 2 frames end up masked.
+inline int padding_valid_frames(float seconds_total, float headroom_sec, int samples_per_frame, int T) {
+    const int64_t samples = (int64_t)((double)seconds_total * 44100.0);
+    const int64_t frames = (samples + samples_per_frame - 1) / samples_per_frame
+                         + (int64_t)((double)headroom_sec * 44100.0 / samples_per_frame);
+    return (int)std::max<int64_t>(1, std::min<int64_t>(frames, T));
+}
+
 struct TransformDuration {
     int canvas_samples = 0;
     int schedule_frames = 0;
@@ -226,17 +236,21 @@ inline std::vector<float> make_sa3_schedule(int steps, float sigma_max, int seq_
 // [io, T] flattened as idx = t*io + c (channel fastest). Callers skip this when cfg_scale == 1.0.
 //   apg_scale: 1.0 = full APG (orthogonal only), 0.0 = vanilla CFG (full diff), else blend.
 //   cfg_norm_threshold: >0 clamps the guidance-delta L2 norm. scale_phi: CFG-rescale toward cond std.
+//   n_valid: frames that are not padding (0 = all). Norms and projections see only those, and the
+//   orthogonal part is zero past them (dit.py apg_project with a padding_mask).
 inline void cfg_combine(std::vector<float>& v_out,
                         const std::vector<float>& v_cond, const std::vector<float>& v_uncond,
                         const std::vector<float>& x, int N, int io, int T, float sigma,
-                        float cfg_scale, float apg_scale, float scale_phi, float cfg_norm_threshold) {
+                        float cfg_scale, float apg_scale, float scale_phi, float cfg_norm_threshold,
+                        int n_valid = 0) {
+    const int NV = n_valid > 0 ? std::min(N, n_valid * io) : N;
     std::vector<float> cond_den(N), diff(N);
     for (int j = 0; j < N; j++) {
         cond_den[j] = x[j] - v_cond[j] * sigma;
         diff[j]     = (v_uncond[j] - v_cond[j]) * sigma;      // == cond_denoised - uncond_denoised
     }
     if (cfg_norm_threshold > 0.0f) {                          // clamp ||diff|| to the threshold
-        double s = 0; for (int j = 0; j < N; j++) s += (double)diff[j]*diff[j];
+        double s = 0; for (int j = 0; j < NV; j++) s += (double)diff[j]*diff[j];
         float dn = (float)std::sqrt(s);
         if (dn > cfg_norm_threshold) { float sf = cfg_norm_threshold / dn; for (int j = 0; j < N; j++) diff[j] *= sf; }
     }
@@ -244,11 +258,11 @@ inline void cfg_combine(std::vector<float>& v_out,
     if (apg_scale == 0.0f) {
         cfg_diff = diff;                                      // vanilla CFG
     } else {                                                 // APG: project diff off the cond_denoised direction
-        double cn2 = 0; for (int j = 0; j < N; j++) cn2 += (double)cond_den[j]*cond_den[j];
-        double dot = 0; for (int j = 0; j < N; j++) dot += (double)diff[j]*cond_den[j];
+        double cn2 = 0; for (int j = 0; j < NV; j++) cn2 += (double)cond_den[j]*cond_den[j];
+        double dot = 0; for (int j = 0; j < NV; j++) dot += (double)diff[j]*cond_den[j];
         float proj = cn2 > 1e-16 ? (float)(dot / cn2) : 0.0f; // <diff,cond_hat>/||cond_den|| coefficient
         for (int j = 0; j < N; j++) {
-            float orth = diff[j] - proj * cond_den[j];
+            float orth = j < NV ? diff[j] - proj * cond_den[j] : 0.0f;
             cfg_diff[j] = (apg_scale == 1.0f) ? orth : apg_scale*orth + (1.0f - apg_scale)*diff[j];
         }
     }
@@ -859,6 +873,10 @@ struct GenParams {
     // Matches the official SA3 default (6.0). 0 lets the model "end" the piece (silence/fade tail);
     // >0 leaves room so the kept region has no ending — the basis for continuation / loop generation.
     float duration_padding_sec = 6.0f;
+    // Leave the padded frames at the end of the canvas out of self-attention and of the guidance
+    // projection, as stable_audio_3's generate() does. Its LatCH-guided path has no such mask, so
+    // keep this off to match a guided render.
+    bool padding_mask = false;
     int target_n_samp = 0;          // optional exact final sample count; 0 = frames*4096
     // Optional conditioning/schedule length independent of the final crop.
     // Zero keeps the historical length resolution. Hosts that generate a
@@ -1748,6 +1766,15 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         pad_frames = std::max(pad_frames, cover - eff_frames);
     }
     const int T = eff_frames + pad_frames;
+    // Headroom as each path sizes its canvas. Inpaint conditions on its whole canvas (so nothing is
+    // masked) unless the caller sets conditioning_seconds_total.
+    int n_valid = 0;
+    if (params.padding_mask) {
+        const float headroom = inpaint ? params.inpaint_padding_sec
+                             : has_init ? 6.0f : std::max(0.0f, duration_padding_sec);
+        n_valid = sa3::padding_valid_frames(conditioned_secs, headroom, samples_per_frame, T);
+        printf("padding mask: %d of %d latent frames valid\n", n_valid, T);
+    }
     const int cond_dim = tc.dim, ctx_len = max_len + 1;
     const int N = T * dc.io;
     if (same_l_flash_attn) {
@@ -2304,7 +2331,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                        params.lane_isolation, params.lane_isolation_until);
             }
             ggml_tensor* v0 = sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local, map_of(0),
-                                               false, nullptr, iso_mask);
+                                               false, nullptr, iso_mask, nullptr, n_valid);
             ggml_tensor* acc = v0;
             for (size_t k = 0; k < lanes.size(); k++) {
                 LaneIn& li = lane_in[k];
@@ -2316,7 +2343,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                     ggml_set_input(li.cross);
                 }
                 ggml_tensor* vk = sa3::dit_forward(dctx, DIT, x_in, tfeat, li.cross ? li.cross : cross, glob,
-                                                   pos_d, ones, dc, local, map_of(k + 1), false, nullptr, iso_mask);
+                                                   pos_d, ones, dc, local, map_of(k + 1), false, nullptr, iso_mask,
+                                                   nullptr, n_valid);
                 acc = ggml_add(dctx, acc, ggml_mul(dctx, ggml_sub(dctx, vk, v0), li.e));   // broadcast over io
             }
             vel = ggml_cont(dctx, acc);
@@ -2324,7 +2352,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             vel = ggml_cont(dctx, sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local,
                                                    dit_functional_.active ? &dit_functional_.map : nullptr,
                                                    false, denv.eS ? &denv : nullptr, nullptr,
-                                                   dit_ctrl.active ? &dit_ctrl : nullptr));
+                                                   dit_ctrl.active ? &dit_ctrl : nullptr, n_valid));
         }
         ggml_set_output(vel);
         gf_dit = ggml_new_graph_custom(dctx, 32768 * (1 + lane_in.size()), false);
@@ -2488,7 +2516,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             vbuf_unc.resize(N); vcfg.resize(N);
             ggml_backend_tensor_get(vel, vbuf_unc.data(), 0, N*sizeof(float));
             sa3::cfg_combine(vcfg, vbuf, vbuf_unc, host_x, N, dc.io, T, tcur,
-                             cfg_scale, apg_scale, cfg_rescale, cfg_norm_threshold);
+                             cfg_scale, apg_scale, cfg_rescale, cfg_norm_threshold, n_valid);
             v_use = vcfg.data();
         }
         parity.put("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
@@ -2586,6 +2614,12 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     } else {
         nets_resident_ = true;       // resident: keep for next call, destructor frees
     }
+
+    // Masked frames decode to garbage; stable_audio_3 mutes them. Only heard when the caller asks for
+    // more output than the conditioned length plus headroom.
+    if (n_valid > 0)
+        for (int64_t from = (int64_t)n_valid * samples_per_frame, c = 0; c < n_ch; c++)
+            for (int64_t i = from; i < n_samp; i++) ab[(size_t)(c*n_samp + i)] = 0.0f;
 
     // truncate the padded canvas back to the requested length (planar -> compact each channel)
     int out_n_samp = has_init && !inpaint ? init_src_n : eff_frames * sc.patch_size * sc.output_seg;
