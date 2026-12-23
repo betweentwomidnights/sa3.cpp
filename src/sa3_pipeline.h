@@ -2089,6 +2089,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
     };
     parity.put("noise0.f32", host_x.data(), host_x.size());
+    parity.put("stepnoise.f32", stepnoise.data(), stepnoise.size());   // ping-pong only
     parity.put("sigmas.f32", sigmas.data(), sigmas.size());
 
     // ---------- inpaint: build local_add_cond = [mask(1) | z_init*mask(256)] ----------

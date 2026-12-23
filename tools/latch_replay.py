@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Owner: WINTERMUTE (created 2026-12-23)
-"""Run stable_audio_3's guided Euler sampler over an sa3.cpp guided render and compare.
+"""Run stable_audio_3's guided Euler or ping-pong sampler over an sa3.cpp guided render and compare.
 
 The C++ render records its start noise, sigmas and the velocity its DiT returned at each step
 (SA3_PARITY_DUMP=<dir>). Here the real PyTorch sampler runs with a stand-in model that hands back
@@ -50,10 +50,12 @@ def main():
     ap.add_argument("--iter", type=int, default=4)
     ap.add_argument("--softclip", type=float, default=0.0)
     ap.add_argument("--tanh-gelu", action="store_true", help="give the PyTorch heads the C++ GELU approximation")
+    ap.add_argument("--pingpong", action="store_true", help="the render used --sampler pingpong")
     ap.add_argument("--max-rel", type=float, default=1e-3)
     args = ap.parse_args()
 
-    from stable_audio_3.inference.latch_guided import sample_flow_euler_multi_latch_guided
+    from stable_audio_3.inference.latch_guided import (sample_flow_euler_multi_latch_guided,
+                                                       sample_flow_pingpong_multi_latch_guided)
     from stable_audio_3.models.latch import load_latch_from_checkpoint
 
     dump = Path(args.dump)
@@ -83,9 +85,16 @@ def main():
         seen.append(x[0].numpy().T.copy())
         return bct(f"step{len(seen) - 1}_v.f32")
 
-    out = sample_flow_euler_multi_latch_guided(
-        stand_in, noise, sigmas, guides, rho=args.rho, mu=args.mu, gamma=0.0, n_iter=args.iter,
-        guide_softclip=args.softclip, disable_tqdm=True)
+    sampler, real_randn_like = sample_flow_euler_multi_latch_guided, torch.randn_like
+    if args.pingpong:      # its only random draw (gamma is 0) is the fresh noise of each step
+        sampler = sample_flow_pingpong_multi_latch_guided
+        fresh = f32("stepnoise.f32").reshape(steps, frames, IO)
+        torch.randn_like = lambda x, *a, **k: torch.from_numpy(fresh[len(seen) - 1].T.copy())[None]
+    try:
+        out = sampler(stand_in, noise, sigmas, guides, rho=args.rho, mu=args.mu, gamma=0.0, n_iter=args.iter,
+                      guide_softclip=args.softclip, disable_tqdm=True)
+    finally:
+        torch.randn_like = real_randn_like
 
     worst = 0.0
     for i in range(steps):
@@ -99,7 +108,11 @@ def main():
     worst = max(worst, e)
     unguided = noise[0].numpy().T.copy()
     for i in range(steps):
-        unguided += float(sigmas[i + 1] - sigmas[i]) * f32(f"step{i}_v.f32").reshape(-1, IO)
+        t, t_next, v = float(sigmas[i]), float(sigmas[i + 1]), f32(f"step{i}_v.f32").reshape(-1, IO)
+        if args.pingpong:
+            unguided = (1.0 - t_next) * (unguided - t * v) + t_next * fresh[i]
+        else:
+            unguided += (t_next - t) * v
     print(f"final latent      {e:.2e}   (the same velocities without guidance differ by {rel(unguided, py):.2e})")
     print(f"worst {worst:.2e} ({'ok' if worst <= args.max_rel else 'MISMATCH'}, limit {args.max_rel:g})")
     return 0 if worst <= args.max_rel else 1
