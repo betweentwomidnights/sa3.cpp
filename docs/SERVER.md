@@ -201,10 +201,12 @@ render. A file with the wrong shape or a NaN fails the job and writes nothing.
 ## LatCH guidance (`latch`)
 
 `latch: [{path, values, raw_units=false, weight=1, start_pct=0, end_pct=1, loss?}]` steers a render with
-head GGUFs (`tools/convert_latch.py`). `values` is one number or a curve, in [-1, 1] of the head's range, or
+head GGUFs (`tools/convert_latch.py`). `values` is an array: one number, or a curve, in [-1, 1] of the head's range, or
 in the head's own units with `raw_units`. `latch_rho` and `latch_mu` default to the first head's
 `latch.default_gain`; `latch_gamma` (0.3), `latch_n_iter` (4) and `latch_softclip` (0) match the CLI.
-Unknown guide fields are refused.
+Unknown fields, and fields of the wrong type, are refused. A head with several channels takes one value, or one curve per channel, one
+after another. `latch_frames` (optional) is the latent length the curves were made for; a render of any other
+length then fails instead of stretching them.
 
 ## choosing the DiT and the sampler
 

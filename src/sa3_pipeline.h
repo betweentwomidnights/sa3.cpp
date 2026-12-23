@@ -844,6 +844,7 @@ struct GenParams {
         bool raw_units = false;
     };
     std::vector<LatchGuideSpec> latch_guides;
+    int   latch_frames = 0;          // the latent length the curves were made for; > 0: refuse any other
     float latch_rho = -1.0f;         // <0 = auto from first head's latch.default_gain (e.g. 512 for medium)
     float latch_mu  = -1.0f;         // <0 = auto from first head's latch.default_gain (0 = disabled)
     float latch_gamma = 0.3f;        // noise aug std at t=0
@@ -1748,6 +1749,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         pad_frames = std::max(pad_frames, cover - eff_frames);
     }
     const int T = eff_frames + pad_frames;
+    // A beat grid resampled to another length is a smear of small bumps, so a caller can pin the length.
+    if (!params.latch_guides.empty() && params.latch_frames > 0 && params.latch_frames != T)
+        throw std::invalid_argument("latch: the curves are for " + std::to_string(params.latch_frames)
+                                    + " latent frames, this render has " + std::to_string(T));
     const int cond_dim = tc.dim, ctx_len = max_len + 1;
     const int N = T * dc.io;
     if (same_l_flash_attn) {
@@ -2362,15 +2367,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                         ? (gs.values[k] - lc.norm.raw_mean) / lc.norm.raw_std : gs.values[k])
                     : sa3::control::norm_to_model(gs.values[k], lc.norm);
             }
-            const size_t n_pts = (lc.out_channels > 0) ? (mapped.size() / (size_t)lc.out_channels) : 0;
-            std::vector<float> resamp_ct;
-            sa3::control::resample_mc_to_T(mapped.data(), lc.out_channels, std::max<size_t>(1, n_pts), T, resamp_ct);
-            // Transpose [C, T] -> [T, C] (ggml ne = [C, T], channel fastest)
-            al.target.resize((size_t)lc.out_channels * (size_t)T);
-            for (int t = 0; t < T; t++)
-                for (int c = 0; c < lc.out_channels; c++)
-                    al.target[(size_t)t * (size_t)lc.out_channels + (size_t)c] =
-                        resamp_ct[(size_t)c * (size_t)T + (size_t)t];
+            al.target = sa3::latch_guide::guide_target(mapped, lc.out_channels, T);
             al.weight = gs.weight;
             // Match latch_guided.py: int(num_steps * start_pct), int(num_steps * end_pct)
             al.start_step = (int)(gs.start_pct * (float)steps);
@@ -2408,7 +2405,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             const auto& lc = al.runner->cfg;
             al.runner->forward(xin, tval, l_pred);
             sa3::latch_guide::criterion_and_grad(al.loss_type, l_pred, al.target,
-                                                 lc.out_channels, T, 1.0f, l_up);
+                                                 lc.out_channels, T, lc.huber_beta, l_up);
             for (float& u : l_up) u *= w;
             al.runner->backward_vjp(xin, tval, l_up, l_gx);
             for (size_t j = 0; j < gsum.size(); j++) gsum[j] += l_gx[j];

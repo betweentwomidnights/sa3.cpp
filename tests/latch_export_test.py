@@ -53,6 +53,17 @@ def main():
     if "rotary_emb.inv_freq" not in tensors or cfg["heads"] != 8:
         failures.append("buffers missing from the averaged export")
 
+    # What the PyTorch side reads from a checkpoint and its defaults: no loss named means MSE.
+    cfg, _, _ = export({"state_dict": state(256, 8, 1.0)})
+    if cfg["loss_type"] != "mse" or cfg["huber_beta"] != 1.0 or "epoch" in cfg:
+        failures.append(f"defaults: {cfg['loss_type']}, beta {cfg.get('huber_beta')}, epoch {cfg.get('epoch')}")
+    cfg, _, _ = export({"state_dict": state(256, 8, 1.0), "loss_type": "smooth_l1", "huber_beta": 0.25, "epoch": 18,
+                        "avg_loss": 0.1, "val_loss": None, "selected_on": "val_loss", "target_kind_default": "beat_grid"})
+    got = {k: cfg.get(k) for k in ("loss_type", "huber_beta", "epoch", "avg_loss", "selected_on", "target_kind_default")}
+    if got != {"loss_type": "smooth_l1", "huber_beta": 0.25, "epoch": 18, "avg_loss": 0.1, "selected_on": "val_loss",
+               "target_kind_default": "beat_grid"} or "val_loss" in cfg:
+        failures.append(f"training facts were not carried over: {got}")
+
     for f in failures:
         print("FAIL", f)
     if not failures:

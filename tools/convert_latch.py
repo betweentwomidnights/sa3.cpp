@@ -31,6 +31,11 @@ def main():
     w.add_string("latch.unit", str(cfg.get("unit", "")))
     w.add_string("latch.t_injection", str(cfg.get("t_injection", "adaln_zero")))
     w.add_string("latch.loss_type", str(cfg.get("loss_type", "smooth_l1")))
+    w.add_float32("latch.huber_beta", float(cfg.get("huber_beta", 1.0)))
+    for key, add in (("epoch", w.add_uint32), ("avg_loss", w.add_float32), ("val_loss", w.add_float32),
+                     ("selected_on", w.add_string), ("target_kind_default", w.add_string)):
+        if cfg.get(key) is not None:
+            add("latch." + key, cfg[key])
     w.add_uint32("latch.in_channels", int(cfg.get("in_channels", 256)))
     w.add_uint32("latch.out_channels", int(cfg.get("out_channels", 1)))
     w.add_uint32("latch.dim", int(cfg.get("dim", 512)))

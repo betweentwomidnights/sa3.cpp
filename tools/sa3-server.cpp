@@ -1383,7 +1383,7 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
             yyjson_val* values = yyjson_obj_get(it, "values");
             if (!path || !yyjson_is_str(path) || yyjson_get_len(path) == 0) perr = "latch: path is required";
             else if (!values || !yyjson_is_arr(values) || yyjson_arr_size(values) == 0 || yyjson_arr_size(values) > 65536)
-                perr = "latch: values must be a non-empty array of numbers";
+                perr = "latch: values must be an array of 1 to 65536 numbers";
             if (!perr.empty()) break;
             g.path = yyjson_get_str(path);
             size_t vi, vn; yyjson_val* x;
@@ -1391,23 +1391,39 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
                 if (!yyjson_is_num(x)) { perr = "latch: values must be numbers"; break; }
                 g.values.push_back((float)yyjson_get_num(x));
             }
-            auto num = [&](const char* key, float d) { yyjson_val* f = yyjson_obj_get(it, key); return f && yyjson_is_num(f) ? (float)yyjson_get_num(f) : d; };
+            // A present field of the wrong type is an error too, for the same reason.
+            auto num = [&](const char* key, float d) {
+                yyjson_val* f = yyjson_obj_get(it, key);
+                if (f && !yyjson_is_num(f)) perr = std::string("latch: ") + key + " must be a number";
+                return f && yyjson_is_num(f) ? (float)yyjson_get_num(f) : d;
+            };
             yyjson_val* raw = yyjson_obj_get(it, "raw_units");
+            if (raw && !yyjson_is_bool(raw)) perr = "latch: raw_units must be true or false";
             g.raw_units = raw && yyjson_is_true(raw);
             g.weight    = num("weight", 1.0f);
             g.start_pct = num("start_pct", 0.0f);
             g.end_pct   = num("end_pct", 1.0f);
-            if (yyjson_val* loss = yyjson_obj_get(it, "loss"); loss && yyjson_is_str(loss)) g.loss_override = yyjson_get_str(loss);
+            if (yyjson_val* loss = yyjson_obj_get(it, "loss"); loss && !yyjson_is_null(loss)) {
+                if (yyjson_is_str(loss)) g.loss_override = yyjson_get_str(loss);
+                else perr = "latch: loss must be a string";
+            }
             if (perr.empty() && !(g.start_pct >= 0.0f && g.start_pct <= g.end_pct && g.end_pct <= 1.0f))
                 perr = "latch: 0 <= start_pct <= end_pct <= 1";
             if (!perr.empty()) break;
             params.latch_guides.push_back(std::move(g));
         }
     }
+    for (const char* key : {"latch_rho", "latch_mu", "latch_gamma", "latch_softclip"})
+        if (yyjson_val* f = yyjson_obj_get(root, key); perr.empty() && f && !yyjson_is_num(f)) perr = std::string(key) + " must be a number";
+    for (const auto& [key, lo, hi] : {std::tuple{"latch_n_iter", 0, 128}, std::tuple{"latch_frames", 0, 65536}})
+        if (yyjson_val* f = yyjson_obj_get(root, key); perr.empty() && f &&
+            !(yyjson_is_int(f) && yyjson_get_num(f) >= lo && yyjson_get_num(f) <= hi))
+            perr = std::string(key) + " must be a whole number from " + std::to_string(lo) + " to " + std::to_string(hi);
+    params.latch_frames   = I("latch_frames", 0);
     params.latch_rho      = (float)D("latch_rho", -1.0);      // < 0: the first head's default gain
     params.latch_mu       = (float)D("latch_mu", -1.0);
     params.latch_gamma    = (float)D("latch_gamma", 0.3);
-    params.latch_n_iter   = std::max(0, std::min(32, I("latch_n_iter", 4)));
+    params.latch_n_iter   = I("latch_n_iter", 4);
     params.latch_softclip = (float)D("latch_softclip", 0.0);
 
     // "lora_envelope": [[sec, amount], ...] -- one automation curve for every DiT adapter in "loras"
@@ -1896,6 +1912,9 @@ int main(int argc, char** argv) {
         if (!valid_model_variant(variant) || !valid_model_encoding(encoding)) {
             res.status = 400; res.set_content(json_err("unknown model variant or DiT tier"), "application/json"); return;
         }
+        if (!g_dit_override.empty()) {      // it would be loaded in place of the chosen model's own
+            res.status = 409; res.set_content(json_err("the server was started with --dit, which fixes the model"), "application/json"); return;
+        }
         std::string t5_encoding, ae_encoding;
         { std::lock_guard<std::mutex> lk(g_selection_mtx); t5_encoding = g_t5_encoding; ae_encoding = g_ae_encoding; }
         sa3::ModelPaths paths;
@@ -2247,8 +2266,12 @@ int main(int argc, char** argv) {
             res.status = 400; res.set_content(json_err(perr), "application/json"); return;
         }
         ForgeJob forge;
-        const bool names_ok = work_name(root, "latent_out", forge.latent_path, forge.latent_name, perr) &&
-                              work_name(root, "audio_out", forge.audio_path, forge.audio_name, perr);
+        bool names_ok = work_name(root, "latent_out", forge.latent_path, forge.latent_name, perr) &&
+                        work_name(root, "audio_out", forge.audio_path, forge.audio_name, perr);
+        if (names_ok && !forge.latent_name.empty() && forge.latent_name == forge.audio_name) {
+            perr = "latent_out and audio_out must be different files";
+            names_ok = false;
+        }
         yyjson_doc_free(doc);
         if (!names_ok) { res.status = 400; res.set_content(json_err(perr), "application/json"); return; }
 
@@ -2278,6 +2301,7 @@ int main(int argc, char** argv) {
             if (g_work_dir.empty()) return fail(400, "latent files need the server to be started with --work-dir");
             if (in_name.empty() || (dec ? forge.audio_name : forge.latent_name).empty())
                 return fail(400, dec ? "latent and audio_out are required" : "audio and latent_out are required");
+            if (in_name == (dec ? forge.audio_name : forge.latent_name)) return fail(400, "the output would overwrite the input");
             std::error_code ec;
             if (!std::filesystem::is_regular_file(forge.in_path, ec)) return fail(400, "no such file: " + in_name);
 

@@ -54,7 +54,8 @@ def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None,
         "feature_name": str(data.get("feature_name") or ""),
         "unit": str(unit or ""),
         "t_injection": t_inj,
-        "loss_type": str(data.get("loss_type") or "smooth_l1"),
+        "loss_type": str(data.get("loss_type") or "mse"),       # stable_audio_3's default
+        "huber_beta": float(data.get("huber_beta") or 1.0),
         "in_channels": in_ch,
         "out_channels": out_ch,
         "dim": dim,
@@ -69,6 +70,11 @@ def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None,
         "norm_max": float(norm_max),
         "default_gain": float(default_gain),
     }
+    # Facts about the training that an app can show; absent when the checkpoint does not record them.
+    for key, kind in (("epoch", int), ("avg_loss", float), ("val_loss", float), ("selected_on", str),
+                      ("target_kind_default", str)):
+        if data.get(key) is not None:
+            config[key] = kind(data[key])
 
     flat = {}
     for k, v in state.items():

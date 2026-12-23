@@ -58,7 +58,8 @@ class Server:
 
     def call(self, method, path, body=None):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method,
-                                     data=None if body is None else json.dumps(body).encode())
+                                     data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return r.status, json.loads(r.read())
@@ -120,10 +121,23 @@ def main() -> int:
                            ("/decode", {"latent": "../g.npy", "audio_out": "y.npy"}),
                            ("/decode", {"latent": "g.npy"}),
                            ("/decode", {"latent": "nothing.npy", "audio_out": "y.npy"}),
-                           ("/encode", {"audio": "d.npy"})):
+                           ("/encode", {"audio": "d.npy"}),
+                           ("/generate", {**render, "latent_out": "same.npy", "audio_out": "same.npy"}),
+                           ("/decode", {"latent": "g.npy", "audio_out": "g.npy"})):
             status, reply = srv.call("POST", path, body)
             assert status == 400 and reply.get("error"), (path, body, status, reply)
         assert not (tmp / "x.npy").exists()
+        assert np.array_equal(np.load(work / "g.npy"), z), "a refused /decode must not touch its input"
+
+        # a steering field of the wrong type must not fall back to its default (raw dB read as -1..1, say)
+        one = {"path": "head.gguf", "values": [0]}
+        for bad, named in (({"latch": [{**one, "weight": "2"}]}, "weight"), ({"latch": [{**one, "raw_units": 1}]}, "raw_units"),
+                           ({"latch": [{**one, "loss": 3}]}, "loss"), ({"latch": [{**one, "end_pct": None}]}, "end_pct"),
+                           ({"latch": [{**one, "values": [0] * 65537}]}, "65536"), ({"latch": [one], "latch_rho": "512"}, "latch_rho"),
+                           ({"latch": [one], "latch_n_iter": 1000}, "latch_n_iter"), ({"latch": [one], "latch_frames": -1}, "latch_frames")):
+            status, reply = srv.call("POST", "/generate", {**render, **bad})
+            assert status == 400 and named in reply.get("error", ""), (named, status, reply)
+        print("steering fields of the wrong type are refused")
 
         np.save(work / "wrong.npy", np.zeros((128, 10), np.float32))
         done = srv.job("/decode", {"latent": "wrong.npy", "audio_out": "y.npy"})
@@ -159,6 +173,8 @@ def main() -> int:
         # the override is really what ran: a different DiT gives a different latent, the same file the same one
         assert np.array_equal(b, z) == (not base), (dit.name, b.std())
         print(f"--dit {dit.name}: latent std {b.std():.3f}")
+        status, reply = srv.call("POST", "/models/select", {"variant": "medium", "encoding": "f32"})
+        assert status == 409 and "--dit" in reply["error"], (status, reply)     # it would run this DiT under another name
         if base:    # medium-base is rectified flow: left to itself the engine must take Euler, as stable_audio_3 does
             runs = {}
             for sampler in ("euler", "pingpong"):
@@ -198,6 +214,8 @@ def main() -> int:
                 assert status == 400 and reply.get("error"), (bad, status, reply)
             done = srv.job("/generate", {**steer, "latch": [{"path": str(tmp / "no-such.gguf"), "values": [0]}]})
             assert done["status"] == "failed", done
+            done = srv.job("/generate", {**steer, **guide(-8), "latch_frames": 7})
+            assert done["status"] == "failed" and "latent frames" in done["error"], done
             print("bad guides are refused")
     finally:
         srv.stop()

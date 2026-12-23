@@ -32,6 +32,7 @@ struct LatchConfig {
     std::string feature_name;
     std::string t_injection = "adaln_zero"; // "adaln_zero" | "film" | "concat"
     std::string loss_type = "smooth_l1";
+    float huber_beta = 1.0f;       // smooth_l1's beta, as the head was trained
     int in_channels = 256;
     int out_channels = 1;
     int dim = 512;
@@ -65,6 +66,7 @@ struct LatchConfig {
         c.feature_name      = get_str("latch.feature_name", "");
         c.t_injection       = get_str("latch.t_injection", "adaln_zero");
         c.loss_type         = get_str("latch.loss_type", "smooth_l1");
+        c.huber_beta        = get_f32("latch.huber_beta", 1.0f);
         c.in_channels       = get_u32("latch.in_channels", 256);
         c.out_channels      = get_u32("latch.out_channels", 1);
         c.dim               = get_u32("latch.dim", 512);

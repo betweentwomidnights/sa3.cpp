@@ -31,6 +31,25 @@ inline bool is_known_loss(const std::string& loss_type) {
     return false;
 }
 
+// A guide's `values` as the criterion's target: [C, T] flattened channel fastest. One value holds for every
+// channel and frame; otherwise there is one curve per channel (row-major), resampled to T.
+inline std::vector<float> guide_target(const std::vector<float>& values, int C, int T) {
+    if (values.empty() || C < 1 || T < 1) throw std::invalid_argument("latch: a guide needs at least one value");
+    std::vector<float> out((size_t)C * (size_t)T);
+    if (values.size() == 1) {
+        std::fill(out.begin(), out.end(), values[0]);
+        return out;
+    }
+    if (values.size() % (size_t)C != 0)
+        throw std::invalid_argument("latch: " + std::to_string(values.size()) + " values do not divide into the head's "
+                                    + std::to_string(C) + " channels");
+    std::vector<float> ct;
+    control::resample_mc_to_T(values.data(), C, values.size() / (size_t)C, T, ct);
+    for (int t = 0; t < T; t++)
+        for (int c = 0; c < C; c++) out[(size_t)t * (size_t)C + (size_t)c] = ct[(size_t)c * (size_t)T + (size_t)t];
+    return out;
+}
+
 // Compute scalar loss and exact analytical upstream gradient dL/dpred (same shape as pred).
 // Layout: [C, T] flattened as idx = t*C + c (ggml ne = [C, T], channel fastest).
 inline float criterion_and_grad(const std::string& loss_type,

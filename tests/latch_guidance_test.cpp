@@ -102,6 +102,23 @@ int main() {
     check_ref("self_modulated", {2.0f, 2.2f, 2.8f, 2.5f, 1.6f, 2.1f}, 1.370426774f,
               {-0.166666672f, -0.131264299f, -0.166666672f, -0.166666672f, -0.166666672f, -0.166666672f});
 
+    // A guide's values onto [C, T], channel fastest: one value for all, or one curve per channel.
+    {
+        auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+            if (a != b) { std::fprintf(stderr, "FAIL guide_target\n"); std::exit(1); }
+        };
+        same(sa3::latch_guide::guide_target({7.0f}, 3, 2), {7, 7, 7, 7, 7, 7});
+        same(sa3::latch_guide::guide_target({1, 2, 10, 20}, 2, 2), {1, 10, 2, 20});
+        same(sa3::latch_guide::guide_target({1, 3}, 1, 3), {1, 2, 3});
+        same(sa3::latch_guide::guide_target({5, 6}, 2, 2), {5, 6, 5, 6});
+        for (const auto& bad : std::vector<std::vector<float>>{{}, {1, 2, 3, 4}}) {
+            bool threw = false;
+            try { sa3::latch_guide::guide_target(bad, 3, 2); } catch (const std::invalid_argument&) { threw = true; }
+            if (!threw) { std::fprintf(stderr, "FAIL %zu values for 3 channels were accepted\n", bad.size()); std::exit(1); }
+        }
+        std::printf("  guide_target ok\n");
+    }
+
     // A loss this port does not have must fail, not run as something else (cosine_rotinv, chroma_rung1,
     // band_hinge exist in Python only; a typo must not turn into MSE either).
     for (const char* bad : {"cosine_rotinv", "smoothl1"}) {
