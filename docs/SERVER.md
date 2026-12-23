@@ -226,6 +226,10 @@ Fields that contradict each other are refused. So is an output with the name of 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how
 `medium-base` is served. `/models/select` is refused while it is in use.
 
+## counting tokens (`POST /tokenize`)
+
+`{text}` gives `{tokens, max_tokens}`: the text encoder reads only the first `max_tokens`.
+
 ## Per-adapter layer filters
 
 Set `layer_filter` on any DiT entry in `loras` or `lora_lanes[].loras`. It excludes that adapter
