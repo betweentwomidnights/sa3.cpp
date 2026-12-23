@@ -977,6 +977,10 @@ struct GenResult {
     float conditioning_seconds_total = 0.0f;
     int conditioning_latent_frames = 0;
     sampling::Sampler sampler = sampling::Sampler::Auto;   // the one that ran, never Auto
+    // The sampled latent before latent loudness, time-major [latent_sample_size][latent_channels]:
+    // what stable_audio_3 hands to latents_sink.
+    std::vector<float> latent;
+    int latent_channels = 0;
 };
 
 // Holds the loaded models for the life of the process. Move-only (owns the backend + buffers).
@@ -2146,6 +2150,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     parity.get("latent.f32", host_x.data(), host_x.size());
     parity.put("latent.f32", host_x.data(), host_x.size());
     LoudnessMeta loudness_meta = make_loudness_meta(params.loudness);
+    std::vector<float> sampled_latent = host_x;
     apply_latent_loudness(host_x, params.loudness, loudness_meta);
     if (params.should_cancel && params.should_cancel())
         throw_cancelled_after_frugal_cleanup();
@@ -2318,6 +2323,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     r.conditioning_seconds_total = conditioned_secs;
     r.conditioning_latent_frames = schedule_frames;
     r.sampler = sampler;
+    r.latent = std::move(sampled_latent);
+    r.latent_channels = dc.io;
     return r;
 }
 

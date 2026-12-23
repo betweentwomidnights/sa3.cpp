@@ -8,6 +8,7 @@
 #include "same_ae.h"
 #include "lora.h"
 #include "sa3_pipeline.h"
+#include "npy.h"
 #include "env.h"
 #include "rng.h"
 #include "wav.h"
@@ -65,6 +66,8 @@ int main(int argc, char** argv) {
     const char* adapters_dir = (env_ad && *env_ad) ? env_ad : nullptr; // --adapters-dir / SA3_ADAPTERS_DIR (else = models_dir)
     std::string prompt = "Upbeat funk groove with slap bass, bright horns, tight drums";
     const char* wav_p = "song.wav";
+    const char* latent_out_p = nullptr;   // --latent-out: the sampled latent as .npy (256, frames)
+    const char* audio_out_p = nullptr;    // --audio-out: the audio as float .npy (2, samples)
     std::vector<std::pair<float,float>> lora_envelope;   // --lora-envelope: strength automation
     std::string lora_envelope_mode = "velocity";         // --lora-envelope-mode velocity|layer
     std::vector<sa3::GenParams::LoraLane> lanes;          // --lane ... (see usage)
@@ -112,6 +115,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rng")    && i+1 < argc) rng = argv[++i];
         else if (!strcmp(argv[i], "--rng-cuda-blocks") && i+1 < argc) rng_cuda_blocks = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out")    && i+1 < argc) wav_p = argv[++i];
+        else if (!strcmp(argv[i], "--latent-out") && i+1 < argc) latent_out_p = argv[++i];
+        else if (!strcmp(argv[i], "--audio-out")  && i+1 < argc) audio_out_p = argv[++i];
         else if (!strcmp(argv[i], "--init")   && i+1 < argc) init_p = argv[++i];
         else if (!strcmp(argv[i], "--init-noise-level") && i+1 < argc) init_noise_level = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--legacy-schedule")) legacy_schedule = true;
@@ -429,6 +434,10 @@ int main(int argc, char** argv) {
         sa3::GenResult r = pipe.generate(params);
         double tp = sa3::wall_time_s();
         sa3::write_wav_planar(wav_p, r.samples.data(), r.n_samp, r.n_ch, r.sample_rate);
+        if (latent_out_p)
+            sa3::npy::write_latent(std::filesystem::u8path(latent_out_p), r.latent.data(), r.latent_sample_size, r.latent_channels);
+        if (audio_out_p)
+            sa3::npy::write_planar(std::filesystem::u8path(audio_out_p), r.samples.data(), r.n_ch, r.n_samp);
         sa3::profile_log(prof, "write_wav", sa3::wall_time_s() - tp);
         const double elapsed = sa3::wall_time_s() - t_total0;
         printf("wrote %s  (audio %.2fs, elapsed %.2fs, seed %llu)\n",
