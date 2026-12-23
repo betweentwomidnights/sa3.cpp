@@ -988,6 +988,15 @@ struct GenResult {
     int latent_channels = 0;
 };
 
+// Options for the autoencoder used on its own (Pipeline::decode / encode). Tiling applies to SAME-L only.
+struct CodecOpts {
+    int chunk_size = 128;               // latent frames per tile; 0 = monolithic
+    int overlap = 32;
+    bool keep_models = false;
+    std::function<bool()> should_cancel;
+    std::function<void(const Progress&)> on_progress;
+};
+
 // Holds the loaded models for the life of the process. Move-only (owns the backend + buffers).
 class Pipeline {
 public:
@@ -1008,6 +1017,13 @@ public:
     // so keep_models can vary per call. Applies params.loras over the base DiT for this call and resets
     // after, so consecutive calls may use different adapters. Serialize calls per Pipeline.
     GenResult generate(const GenParams& params);
+
+    // The autoencoder alone: no text encoder, DiT, adapters or loudness processing.
+    // decode: time-major [T][latent_channels()] -> planar audio [ch][n] at 44100 Hz.
+    std::vector<float> decode(const std::vector<float>& latent, int T, const CodecOpts& opts, int& ch, int& n);
+    // encode: planar audio [ch][n] (mono or stereo, any rate) -> time-major [T][latent_channels()].
+    std::vector<float> encode(const std::vector<float>& planar, int ch, int n, int sample_rate, const CodecOpts& opts, int& T);
+    int latent_channels() const { return sc_.latent; }
 
     // Cheap accessors a server/health-check wants.
     const SameConfig& same_config() const { return sc_; }
@@ -1040,6 +1056,15 @@ private:
             printf("  [%zu] %s  target=%s  strength=%.2f\n", i, ae_loras_[i].first.c_str(),
                    adapters[i].target.c_str(), ae_loras_[i].second);
     }
+
+    struct CodecHooks {
+        const std::function<bool()>& should_cancel;
+        const std::function<void(const Progress&)>& on_progress;
+        const std::function<void()>& release;       // frees what a failed or cancelled request must free
+    };
+    int same_flash_mode() const;
+    std::vector<float> encode_frames(const float* planar, int stride, int enc_T, int chunk, int overlap, const CodecHooks& hooks);
+    std::vector<float> decode_frames(const float* z, int T, int chunk, int overlap, const CodecHooks& hooks, int& n_ch, int& n_samp);
 
     bool loaded_ = false;
     bool nets_resident_ = false;       // are the heavy nets currently loaded? (false after a frugal gen)
@@ -1142,6 +1167,368 @@ inline Pipeline& Pipeline::operator=(Pipeline&& o) noexcept {
     return *this;
 }
 
+inline int Pipeline::same_flash_mode() const {
+    int same_l_flash_mode = sc_.chunk ? 0 : nn::same_flash_attn_mode();
+    if (same_l_flash_mode == 2) {
+        const char* bn = ggml_backend_name(backend_);
+        if (bn && (strstr(bn, "CUDA") || strstr(bn, "ROCm") || strstr(bn, "HIP"))) {
+            fprintf(stderr, "[sa3] SA3_SAME_FLASH_ATTN=local is unsupported on %s; falling back to full\n", bn);
+            same_l_flash_mode = 1;
+        }
+    }
+    return same_l_flash_mode;
+}
+
+// Encodes `enc_T` latent frames from planar audio whose channels are `stride` samples apart; returns [enc_T][C].
+// The autoencoder must be loaded. hooks.release() runs before a failure or cancellation is thrown.
+inline std::vector<float> Pipeline::encode_frames(const float* planar, int stride, int enc_T, int encode_chunk_size,
+                                                  int encode_overlap, const CodecHooks& hooks) {
+    GgufModel& AE = AE_;
+    const SameConfig& sc = sc_;
+    const int ds = sc.patch_size * sc.output_seg;
+    const int same_l_flash_mode = same_flash_mode();
+    std::string backend_error;
+    auto compute_checked = [&](ggml_backend_t backend, ggml_cgraph* graph, const char* what) {
+        return graph_compute_checked(backend, graph, what, backend_error);
+    };
+    auto throw_backend_failure = [&]() {
+        hooks.release();
+        throw std::runtime_error(backend_error);
+    };
+    auto throw_cancelled_after_frugal_cleanup = [&]() {
+        hooks.release();
+        throw std::runtime_error("generation cancelled");
+    };
+    std::vector<float> z((size_t)sc.latent * enc_T);
+    struct EncodeGraph {
+        ggml_context* ctx = nullptr;
+        ggml_cgraph* graph = nullptr;
+        ggml_gallocr_t alloc = nullptr;
+        ggml_tensor* audio = nullptr;
+        ggml_tensor* pos = nullptr;
+        ggml_tensor* mask = nullptr;
+        ggml_tensor* pos2 = nullptr;
+        ggml_tensor* mask2 = nullptr;
+        ggml_tensor* z = nullptr;
+        int T = 0, n_samp = 0, n_ch = 0, Nenc = 0, N2 = 0;
+    };
+    auto build_encode_graph = [&](int run_T) {
+        EncodeGraph eg;
+        eg.T = run_T;
+        eg.n_samp = run_T * ds;
+        eg.n_ch = sc.out_channels / sc.patch_size;
+        eg.Nenc = run_T * sc.sub_chunk;
+        eg.N2 = sc.chunk ? eg.Nenc + 2*sc.shift : 0;
+        ggml_init_params encp = { (size_t)512*1024*1024, nullptr, true };
+        eg.ctx = ggml_init(encp);
+        eg.audio = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.n_samp, eg.n_ch);
+        eg.pos = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.Nenc);
+        eg.mask = sc.chunk ? ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.Nenc, eg.Nenc)
+                : same_l_flash_mode == 1 ? ggml_new_tensor_4d(eg.ctx, GGML_TYPE_F16, eg.Nenc, eg.Nenc, 1, 1)
+                : same_l_flash_mode == 2 ? ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk)
+                                         : ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk);
+        ggml_set_input(eg.audio); ggml_set_input(eg.pos); ggml_set_input(eg.mask);
+        if (sc.chunk) {
+            eg.pos2 = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.N2);
+            eg.mask2 = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.N2, eg.N2);
+            ggml_set_input(eg.pos2); ggml_set_input(eg.mask2);
+        }
+        eg.z = ggml_cont(eg.ctx, sa3::same_encode(eg.ctx, AE, eg.audio, sc, run_T, eg.pos, eg.mask, eg.pos2, eg.mask2).z);
+        ggml_set_output(eg.z);
+        eg.graph = ggml_new_graph_custom(eg.ctx, 32768, false);
+        ggml_build_forward_expand(eg.graph, eg.z);
+        eg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
+        ggml_gallocr_alloc_graph(eg.alloc, eg.graph);
+        return eg;
+    };
+    auto free_encode_graph = [&](EncodeGraph& eg) {
+        if (eg.alloc) ggml_gallocr_free(eg.alloc);
+        if (eg.ctx) ggml_free(eg.ctx);
+        eg = EncodeGraph{};
+    };
+    auto run_encode_graph = [&](EncodeGraph& eg, const float* audio_src, std::vector<float>& out) {
+        ggml_backend_tensor_set(eg.audio, audio_src, 0, (size_t)eg.n_samp*eg.n_ch*sizeof(float));
+        set_positions(eg.pos, eg.Nenc);
+        set_swa_bias(eg.mask, sc, eg.Nenc);
+        if (sc.chunk) set_positions(eg.pos2, eg.N2);
+        if (!compute_checked(AE.backend, eg.graph, "SAME encode")) return false;
+        out.resize((size_t)sc.latent * eg.T);
+        ggml_backend_tensor_get(eg.z, out.data(), 0, out.size()*sizeof(float));
+        return true;
+    };
+
+    const bool chunk_path = encode_chunk_size > 0 && !sc.chunk;
+    const bool can_chunk_encode = chunk_path && enc_T >= encode_chunk_size;
+    if (encode_chunk_size > 0 && sc.chunk)
+        fprintf(stderr, "warning: outer chunked encode is only enabled for SAME-L; using monolithic SAME-S encode\n");
+
+    if (hooks.on_progress) hooks.on_progress({"encoding", 0, 1, 0.02f});
+    if (!can_chunk_encode) {
+        throw_if_cancelled(hooks.should_cancel);
+        EncodeGraph eg = build_encode_graph(enc_T);
+        // The canvas is planar with a stride of T frames; a shorter encode needs its own.
+        std::vector<float> compact;
+        const float* enc_src = planar;
+        if (stride != eg.n_samp) {
+            compact.resize((size_t)eg.n_samp * eg.n_ch);
+            for (int c = 0; c < eg.n_ch; c++)
+                memcpy(&compact[(size_t)c*eg.n_samp], planar + (size_t)c*stride,
+                       (size_t)eg.n_samp*sizeof(float));
+            enc_src = compact.data();
+        }
+        std::vector<float> zenc;
+        const bool encoded = run_encode_graph(eg, enc_src, zenc);
+        free_encode_graph(eg);
+        if (!encoded) throw_backend_failure();
+        std::copy(zenc.begin(), zenc.end(), z.begin());
+        throw_if_cancelled(hooks.should_cancel);
+        if (hooks.on_progress) hooks.on_progress({"encoding", 1, 1, 0.1f});
+    } else {
+        // Mirrors stable_audio_3.models.autoencoders encode_audio/decode_audio chunk stitching:
+        // final chunk is anchored to the end; inner chunk edges drop half the overlap.
+        const std::vector<ChunkTile> tiles = plan_chunks(enc_T, encode_chunk_size, encode_overlap);
+        fprintf(stderr, "[sa3] chunked SAME-L encode: %zu chunks, size=%d overlap=%d\n",
+                tiles.size(), encode_chunk_size, encode_overlap);
+
+        EncodeGraph eg = build_encode_graph(encode_chunk_size);
+        std::vector<float> audio_chunk((size_t)eg.n_samp * eg.n_ch);
+        std::vector<float> zchunk;
+        bool cancelled = false;
+        for (size_t i = 0; i < tiles.size(); i++) {
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+            const ChunkTile& tl = tiles[i];   // encode is native latent-frame: no stride scaling
+            const int sample_st = tl.src * ds;
+            for (int c = 0; c < eg.n_ch; c++)
+                memcpy(&audio_chunk[(size_t)c*eg.n_samp],
+                       planar + (size_t)c*stride + sample_st,
+                       (size_t)eg.n_samp*sizeof(float));
+            if (!run_encode_graph(eg, audio_chunk.data(), zchunk)) break;
+
+            const int target_start = tl.out + tl.left;
+            const int copy_count = tl.right - tl.left;
+            for (int t = 0; t < copy_count; t++)
+                memcpy(&z[(size_t)(target_start + t)*sc.latent],
+                       &zchunk[(size_t)(tl.left + t)*sc.latent],
+                       (size_t)sc.latent*sizeof(float));
+            if (hooks.on_progress)
+                hooks.on_progress({"encoding", (int)(i+1), (int)tiles.size(),
+                                    0.02f + 0.08f * (float)(i+1) / (float)tiles.size()});
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+        }
+        free_encode_graph(eg);
+        if (!backend_error.empty())
+            throw_backend_failure();
+        if (cancelled)
+            throw_cancelled_after_frugal_cleanup();
+    }
+    return z;
+}
+
+// Decodes a time-major [T][C] latent to planar audio. The autoencoder must be loaded.
+inline std::vector<float> Pipeline::decode_frames(const float* z, int T, int decode_chunk_size, int decode_overlap,
+                                                  const CodecHooks& hooks, int& n_ch, int& n_samp) {
+    GgufModel& AE = AE_;
+    const SameConfig& sc = sc_;
+    const int ds = sc.patch_size * sc.output_seg;
+    const int same_l_flash_mode = same_flash_mode();
+    std::string backend_error;
+    auto compute_checked = [&](ggml_backend_t backend, ggml_cgraph* graph, const char* what) {
+        return graph_compute_checked(backend, graph, what, backend_error);
+    };
+    auto throw_backend_failure = [&]() {
+        hooks.release();
+        throw std::runtime_error(backend_error);
+    };
+    auto throw_cancelled_after_frugal_cleanup = [&]() {
+        hooks.release();
+        throw std::runtime_error("generation cancelled");
+    };
+    const bool prof = profile_enabled();
+    const double t_dec_total = wall_time_s();
+    double dec_build = 0.0, dec_alloc = 0.0, dec_upload = 0.0, dec_compute = 0.0, dec_download = 0.0;
+
+    struct DecodeGraph {
+        int T = 0, Ndec = 0, N2 = 0, n_samp = 0, n_ch = 0;
+        ggml_context* ctx = nullptr;
+        ggml_tensor* z = nullptr;
+        ggml_tensor* pos = nullptr;
+        ggml_tensor* mask = nullptr;
+        ggml_tensor* pos2 = nullptr;
+        ggml_tensor* mask2 = nullptr;
+        ggml_tensor* audio = nullptr;
+        ggml_cgraph* graph = nullptr;
+        ggml_gallocr_t alloc = nullptr;
+    };
+    auto build_decode_graph = [&](int run_T) {
+        DecodeGraph dg;
+        dg.T = run_T;
+        dg.Ndec = run_T * sc.sub_chunk;
+        dg.N2 = sc.chunk ? dg.Ndec + 2*sc.shift : 0;
+        double ts = wall_time_s();
+        ggml_init_params eip = { (size_t)512*1024*1024, nullptr, true };
+        dg.ctx = ggml_init(eip);
+        dg.z = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, sc.latent, run_T);
+        dg.pos = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.Ndec);
+        dg.mask = sc.chunk ? ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.Ndec, dg.Ndec)
+                : same_l_flash_mode == 1 ? ggml_new_tensor_4d(dg.ctx, GGML_TYPE_F16, dg.Ndec, dg.Ndec, 1, 1)
+                : same_l_flash_mode == 2 ? ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk)
+                                         : ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk);
+        ggml_set_input(dg.z); ggml_set_input(dg.pos); ggml_set_input(dg.mask);
+        if (sc.chunk) {
+            dg.pos2  = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.N2);
+            dg.mask2 = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.N2, dg.N2);
+            ggml_set_input(dg.pos2); ggml_set_input(dg.mask2);
+        }
+        dg.audio = ggml_cont(dg.ctx, sa3::same_decode(dg.ctx, AE, dg.z, sc, run_T, dg.pos, dg.mask, dg.pos2, dg.mask2).audio);
+        ggml_set_output(dg.audio);
+        dg.graph = ggml_new_graph_custom(dg.ctx, 32768, false);
+        ggml_build_forward_expand(dg.graph, dg.audio);
+        dec_build += wall_time_s() - ts;
+        ts = wall_time_s();
+        dg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
+        ggml_gallocr_alloc_graph(dg.alloc, dg.graph);
+        dec_alloc += wall_time_s() - ts;
+        dg.n_samp = (int)dg.audio->ne[0];
+        dg.n_ch = (int)dg.audio->ne[1];
+        return dg;
+    };
+    auto free_decode_graph = [&](DecodeGraph& dg) {
+        ggml_gallocr_free(dg.alloc);
+        ggml_free(dg.ctx);
+        dg = DecodeGraph{};
+    };
+    auto run_decode_graph = [&](DecodeGraph& dg, const float* z_src, std::vector<float>& out) {
+        double ts = wall_time_s();
+        ggml_backend_tensor_set(dg.z, z_src, 0, (size_t)sc.latent*dg.T*sizeof(float));
+        set_positions(dg.pos, dg.Ndec);
+        set_swa_bias(dg.mask, sc, dg.Ndec);
+        if (sc.chunk) set_positions(dg.pos2, dg.N2);
+        dec_upload += wall_time_s() - ts;
+        ts = wall_time_s();
+        if (!compute_checked(AE.backend, dg.graph, "SAME decode")) return false;
+        dec_compute += wall_time_s() - ts;
+        ts = wall_time_s();
+        out.resize((size_t)dg.n_samp*dg.n_ch);
+        ggml_backend_tensor_get(dg.audio, out.data(), 0, out.size()*sizeof(float));
+        dec_download += wall_time_s() - ts;
+        return true;
+    };
+
+    const bool can_chunk_decode = decode_chunk_size > 0 && !sc.chunk && T >= decode_chunk_size;
+    if (decode_chunk_size > 0 && sc.chunk)
+        fprintf(stderr, "warning: outer --chunked-decode is only enabled for SAME-L; using monolithic SAME-S decode\n");
+
+    n_ch = sc.out_channels / sc.patch_size;
+    n_samp = T * sc.patch_size * sc.output_seg;
+    std::vector<float> ab((size_t)n_samp*n_ch, 0.0f);
+    if (hooks.on_progress) hooks.on_progress({"decoding", 0, 1, 0.9f});   // decode spans 0.9..1.0
+    if (!can_chunk_decode) {
+        throw_if_cancelled(hooks.should_cancel);
+        DecodeGraph dg = build_decode_graph(T);
+        const bool decoded = run_decode_graph(dg, z, ab);
+        free_decode_graph(dg);
+        if (!decoded) throw_backend_failure();
+        if (hooks.on_progress) hooks.on_progress({"decoding", 1, 1, 0.95f});  // match chunked path
+        if (hooks.should_cancel && hooks.should_cancel())
+            throw_cancelled_after_frugal_cleanup();
+    } else {
+        const std::vector<ChunkTile> tiles = plan_chunks(T, decode_chunk_size, decode_overlap);
+        fprintf(stderr, "[sa3] chunked SAME-L decode: %zu chunks, size=%d overlap=%d\n",
+                tiles.size(), decode_chunk_size, decode_overlap);
+        DecodeGraph dg = build_decode_graph(decode_chunk_size);
+        std::vector<float> zchunk((size_t)sc.latent * decode_chunk_size);
+        std::vector<float> chunk_audio;
+        const int chunk_samples = decode_chunk_size * ds;
+        bool cancelled = false;
+        for (size_t i = 0; i < tiles.size(); i++) {
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+            const ChunkTile& tl = tiles[i];   // decode stitches in samples: scale the plan by ds
+            for (int t = 0; t < decode_chunk_size; t++)
+                memcpy(&zchunk[(size_t)t*sc.latent], z + (size_t)(tl.src + t)*sc.latent, sc.latent*sizeof(float));
+            if (!run_decode_graph(dg, zchunk.data(), chunk_audio)) break;
+            if (hooks.on_progress)
+                hooks.on_progress({"decoding", (int)(i+1), (int)tiles.size(),
+                                    0.9f + 0.1f * (float)(i+1) / (float)tiles.size()});
+            const int target_start = (tl.out + tl.left) * ds;
+            const int copy_count = (tl.right - tl.left) * ds;
+            for (int c = 0; c < n_ch; c++)
+                memcpy(&ab[(size_t)c*n_samp + target_start],
+                       &chunk_audio[(size_t)c*chunk_samples + tl.left * ds],
+                       (size_t)copy_count*sizeof(float));
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+        }
+        free_decode_graph(dg);
+        if (!backend_error.empty())
+            throw_backend_failure();
+        if (cancelled)
+            throw_cancelled_after_frugal_cleanup();
+    }
+    profile_log(prof, "dec_build", dec_build);
+    profile_log(prof, "dec_alloc", dec_alloc);
+    profile_log(prof, "dec_upload", dec_upload);
+    profile_log(prof, "dec_compute", dec_compute);
+    profile_log(prof, "dec_download", dec_download);
+    profile_log(prof, "dec_total", wall_time_s() - t_dec_total);
+    return ab;
+}
+
+inline std::vector<float> Pipeline::decode(const std::vector<float>& latent, int T, const CodecOpts& opts, int& ch, int& n) {
+    if (!loaded_) throw std::runtime_error("decode: models are not loaded");
+    if (T <= 0 || latent.size() != (size_t)T * sc_.latent) throw std::invalid_argument("decode: latent size does not match its frame count");
+    if (opts.chunk_size < 0 || opts.overlap < 0 || (opts.chunk_size > 0 && opts.overlap >= opts.chunk_size))
+        throw std::invalid_argument("invalid decode_chunk_size/decode_overlap");
+    throw_if_cancelled(opts.should_cancel);
+    ae_loras_.clear();
+    if (!AE_.ctx) AE_ = load_gguf(paths_.same.c_str(), backend_);
+    ensure_ae_loras(AE_);
+    const std::function<void()> release = [this, &opts]() {
+        if (!opts.keep_models) { AE_.free(); ae_applied_.clear(); }
+    };
+    std::vector<float> audio = decode_frames(latent.data(), T, opts.chunk_size, opts.overlap,
+                                             {opts.should_cancel, opts.on_progress, release}, ch, n);
+    release();
+    return audio;
+}
+
+inline std::vector<float> Pipeline::encode(const std::vector<float>& planar, int ch, int n, int sample_rate,
+                                           const CodecOpts& opts, int& T) {
+    if (!loaded_) throw std::runtime_error("encode: models are not loaded");
+    if (n <= 0 || (ch != 1 && ch != 2) || planar.size() != (size_t)ch * n || sample_rate <= 0)
+        throw std::invalid_argument("encode: audio must be mono or stereo and not empty");
+    if (opts.chunk_size < 0 || opts.overlap < 0 || (opts.chunk_size > 0 && opts.overlap >= opts.chunk_size))
+        throw std::invalid_argument("invalid encode_chunk_size/encode_overlap");
+    throw_if_cancelled(opts.should_cancel);
+
+    std::vector<float> resampled;
+    const std::vector<float>* src = &planar;
+    if (sample_rate != 44100) {
+        int out_n = 0;
+        resampled = sa3::resample_planar_linear(planar, n, ch, sample_rate, 44100, out_n);
+        n = out_n;
+        src = &resampled;
+    }
+    const int model_channels = sc_.out_channels / sc_.patch_size;
+    const int ds = sc_.patch_size * sc_.output_seg;
+    const int step = sc_.chunk ? 2 : 1;                       // SAME-S needs an even frame count
+    T = std::max(1, (n + ds - 1) / ds);
+    T = (T + step - 1) / step * step;
+    const int stride = T * ds;
+    std::vector<float> canvas((size_t)model_channels * stride, 0.0f);
+    for (int c = 0; c < model_channels; ++c)
+        std::copy_n(src->data() + (size_t)std::min(c, ch - 1) * n, std::min(n, stride), canvas.data() + (size_t)c * stride);
+
+    ae_loras_.clear();
+    if (!AE_.ctx) AE_ = load_gguf(paths_.same.c_str(), backend_);
+    ensure_ae_loras(AE_);
+    const std::function<void()> release = [this, &opts]() {
+        if (!opts.keep_models) { AE_.free(); ae_applied_.clear(); }
+    };
+    std::vector<float> z = encode_frames(canvas.data(), stride, T, opts.chunk_size, opts.overlap,
+                                         {opts.should_cancel, opts.on_progress, release});
+    release();
+    return z;
+}
+
 inline GenResult Pipeline::generate(const GenParams& params) {
     const bool prof = profile_enabled();
     throw_if_cancelled(params.should_cancel);
@@ -1240,14 +1627,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         (decode_chunk_size > 0 && decode_overlap >= decode_chunk_size))
         throw std::runtime_error("invalid decode_chunk_size/decode_overlap");
 
-    int same_l_flash_mode = sc.chunk ? 0 : nn::same_flash_attn_mode();
-    if (same_l_flash_mode == 2) {
-        const char* bn = ggml_backend_name(shared_backend);
-        if (bn && (strstr(bn, "CUDA") || strstr(bn, "ROCm") || strstr(bn, "HIP"))) {
-            fprintf(stderr, "[sa3] SA3_SAME_FLASH_ATTN=local is unsupported on %s; falling back to full\n", bn);
-            same_l_flash_mode = 1;
-        }
-    }
+    const int same_l_flash_mode = same_flash_mode();
     const bool same_l_flash_attn = same_l_flash_mode != 0;
     const int ds = sc.patch_size * sc.output_seg;
     // NOTE: LoRA/DoRA adapters are applied later, right after the DiT is loaded (before sampling).
@@ -1584,63 +1964,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         if (!AE.ctx) AE = load_gguf(paths_.same.c_str(), backend_);
         ensure_ae_loras(AE);
         z_init.resize(N);
-        struct EncodeGraph {
-            ggml_context* ctx = nullptr;
-            ggml_cgraph* graph = nullptr;
-            ggml_gallocr_t alloc = nullptr;
-            ggml_tensor* audio = nullptr;
-            ggml_tensor* pos = nullptr;
-            ggml_tensor* mask = nullptr;
-            ggml_tensor* pos2 = nullptr;
-            ggml_tensor* mask2 = nullptr;
-            ggml_tensor* z = nullptr;
-            int T = 0, n_samp = 0, n_ch = 0, Nenc = 0, N2 = 0;
-        };
-        auto build_encode_graph = [&](int run_T) {
-            EncodeGraph eg;
-            eg.T = run_T;
-            eg.n_samp = run_T * ds;
-            eg.n_ch = sc.out_channels / sc.patch_size;
-            eg.Nenc = run_T * sc.sub_chunk;
-            eg.N2 = sc.chunk ? eg.Nenc + 2*sc.shift : 0;
-            ggml_init_params encp = { (size_t)512*1024*1024, nullptr, true };
-            eg.ctx = ggml_init(encp);
-            eg.audio = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.n_samp, eg.n_ch);
-            eg.pos = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.Nenc);
-            eg.mask = sc.chunk ? ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.Nenc, eg.Nenc)
-                    : same_l_flash_mode == 1 ? ggml_new_tensor_4d(eg.ctx, GGML_TYPE_F16, eg.Nenc, eg.Nenc, 1, 1)
-                    : same_l_flash_mode == 2 ? ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk)
-                                             : ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk);
-            ggml_set_input(eg.audio); ggml_set_input(eg.pos); ggml_set_input(eg.mask);
-            if (sc.chunk) {
-                eg.pos2 = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.N2);
-                eg.mask2 = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.N2, eg.N2);
-                ggml_set_input(eg.pos2); ggml_set_input(eg.mask2);
-            }
-            eg.z = ggml_cont(eg.ctx, sa3::same_encode(eg.ctx, AE, eg.audio, sc, run_T, eg.pos, eg.mask, eg.pos2, eg.mask2).z);
-            ggml_set_output(eg.z);
-            eg.graph = ggml_new_graph_custom(eg.ctx, 32768, false);
-            ggml_build_forward_expand(eg.graph, eg.z);
-            eg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
-            ggml_gallocr_alloc_graph(eg.alloc, eg.graph);
-            return eg;
-        };
-        auto free_encode_graph = [&](EncodeGraph& eg) {
-            if (eg.alloc) ggml_gallocr_free(eg.alloc);
-            if (eg.ctx) ggml_free(eg.ctx);
-            eg = EncodeGraph{};
-        };
-        auto run_encode_graph = [&](EncodeGraph& eg, const float* audio_src, std::vector<float>& out) {
-            ggml_backend_tensor_set(eg.audio, audio_src, 0, (size_t)eg.n_samp*eg.n_ch*sizeof(float));
-            set_positions(eg.pos, eg.Nenc);
-            set_swa_bias(eg.mask, sc, eg.Nenc);
-            if (sc.chunk) set_positions(eg.pos2, eg.N2);
-            if (!compute_checked(AE.backend, eg.graph, "SAME encode")) return false;
-            out.resize((size_t)sc.latent * eg.T);
-            ggml_backend_tensor_get(eg.z, out.data(), 0, out.size()*sizeof(float));
-            return true;
-        };
-
         // Inpaint reads z_init only where the mask keeps the input, so a window running to the end
         // of the canvas lets the encode stop early; rows past enc_T stay zero and are masked out.
         const bool chunk_path = encode_chunk_size > 0 && !sc.chunk;
@@ -1651,69 +1974,9 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         if (enc_T < T)
             printf("init encode: %d of %d frames (%.2fs of %.2fs); the rest is regenerated\n",
                    enc_T, T, enc_T * (float)ds / 44100.0f, T * (float)ds / 44100.0f);
-        const bool can_chunk_encode = chunk_path && enc_T >= encode_chunk_size;
-        if (encode_chunk_size > 0 && sc.chunk)
-            fprintf(stderr, "warning: outer chunked encode is only enabled for SAME-L; using monolithic SAME-S encode\n");
-
-        if (params.on_progress) params.on_progress({"encoding", 0, 1, 0.02f});
-        if (!can_chunk_encode) {
-            throw_if_cancelled(params.should_cancel);
-            EncodeGraph eg = build_encode_graph(enc_T);
-            // The canvas is planar with a stride of T frames; a shorter encode needs its own.
-            std::vector<float> compact;
-            const float* enc_src = init_audio.data();
-            if (enc_T < T) {
-                compact.resize((size_t)eg.n_samp * eg.n_ch);
-                for (int c = 0; c < eg.n_ch; c++)
-                    memcpy(&compact[(size_t)c*eg.n_samp], &init_audio[(size_t)c*init_L],
-                           (size_t)eg.n_samp*sizeof(float));
-                enc_src = compact.data();
-            }
-            std::vector<float> zenc;
-            const bool encoded = run_encode_graph(eg, enc_src, zenc);
-            free_encode_graph(eg);
-            if (!encoded) throw_backend_failure();
-            std::copy(zenc.begin(), zenc.end(), z_init.begin());
-            throw_if_cancelled(params.should_cancel);
-            if (params.on_progress) params.on_progress({"encoding", 1, 1, 0.1f});
-        } else {
-            // Mirrors stable_audio_3.models.autoencoders encode_audio/decode_audio chunk stitching:
-            // final chunk is anchored to the end; inner chunk edges drop half the overlap.
-            const std::vector<ChunkTile> tiles = plan_chunks(enc_T, encode_chunk_size, encode_overlap);
-            fprintf(stderr, "[sa3] chunked SAME-L encode: %zu chunks, size=%d overlap=%d\n",
-                    tiles.size(), encode_chunk_size, encode_overlap);
-
-            EncodeGraph eg = build_encode_graph(encode_chunk_size);
-            std::vector<float> audio_chunk((size_t)eg.n_samp * eg.n_ch);
-            std::vector<float> zchunk;
-            bool cancelled = false;
-            for (size_t i = 0; i < tiles.size(); i++) {
-                if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-                const ChunkTile& tl = tiles[i];   // encode is native latent-frame: no stride scaling
-                const int sample_st = tl.src * ds;
-                for (int c = 0; c < eg.n_ch; c++)
-                    memcpy(&audio_chunk[(size_t)c*eg.n_samp],
-                           &init_audio[(size_t)c*init_L + sample_st],
-                           (size_t)eg.n_samp*sizeof(float));
-                if (!run_encode_graph(eg, audio_chunk.data(), zchunk)) break;
-
-                const int target_start = tl.out + tl.left;
-                const int copy_count = tl.right - tl.left;
-                for (int t = 0; t < copy_count; t++)
-                    memcpy(&z_init[(size_t)(target_start + t)*sc.latent],
-                           &zchunk[(size_t)(tl.left + t)*sc.latent],
-                           (size_t)sc.latent*sizeof(float));
-                if (params.on_progress)
-                    params.on_progress({"encoding", (int)(i+1), (int)tiles.size(),
-                                        0.02f + 0.08f * (float)(i+1) / (float)tiles.size()});
-                if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-            }
-            free_encode_graph(eg);
-            if (!backend_error.empty())
-                throw_backend_failure();
-            if (cancelled)
-                throw_cancelled_after_frugal_cleanup();
-        }
+        const std::vector<float> zenc = encode_frames(init_audio.data(), init_L, enc_T, encode_chunk_size, encode_overlap,
+                                                    {params.should_cancel, params.on_progress, release_all_for_frugal_cancel});
+        std::copy(zenc.begin(), zenc.end(), z_init.begin());
     }
 
     // ---------- noise (audio2audio: noise = init*(1-sigma_max) + noise*sigma_max) ----------
@@ -2305,131 +2568,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         throw_cancelled_after_frugal_cleanup();
 
     // ---------- decode -> samples ----------
-    const double t_dec_total = wall_time_s();
-    double dec_build = 0.0, dec_alloc = 0.0, dec_upload = 0.0, dec_compute = 0.0, dec_download = 0.0;
-
-    struct DecodeGraph {
-        int T = 0, Ndec = 0, N2 = 0, n_samp = 0, n_ch = 0;
-        ggml_context* ctx = nullptr;
-        ggml_tensor* z = nullptr;
-        ggml_tensor* pos = nullptr;
-        ggml_tensor* mask = nullptr;
-        ggml_tensor* pos2 = nullptr;
-        ggml_tensor* mask2 = nullptr;
-        ggml_tensor* audio = nullptr;
-        ggml_cgraph* graph = nullptr;
-        ggml_gallocr_t alloc = nullptr;
-    };
-    auto build_decode_graph = [&](int run_T) {
-        DecodeGraph dg;
-        dg.T = run_T;
-        dg.Ndec = run_T * sc.sub_chunk;
-        dg.N2 = sc.chunk ? dg.Ndec + 2*sc.shift : 0;
-        double ts = wall_time_s();
-        ggml_init_params eip = { (size_t)512*1024*1024, nullptr, true };
-        dg.ctx = ggml_init(eip);
-        dg.z = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, sc.latent, run_T);
-        dg.pos = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.Ndec);
-        dg.mask = sc.chunk ? ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.Ndec, dg.Ndec)
-                : same_l_flash_mode == 1 ? ggml_new_tensor_4d(dg.ctx, GGML_TYPE_F16, dg.Ndec, dg.Ndec, 1, 1)
-                : same_l_flash_mode == 2 ? ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk)
-                                         : ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk);
-        ggml_set_input(dg.z); ggml_set_input(dg.pos); ggml_set_input(dg.mask);
-        if (sc.chunk) {
-            dg.pos2  = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.N2);
-            dg.mask2 = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.N2, dg.N2);
-            ggml_set_input(dg.pos2); ggml_set_input(dg.mask2);
-        }
-        dg.audio = ggml_cont(dg.ctx, sa3::same_decode(dg.ctx, AE, dg.z, sc, run_T, dg.pos, dg.mask, dg.pos2, dg.mask2).audio);
-        ggml_set_output(dg.audio);
-        dg.graph = ggml_new_graph_custom(dg.ctx, 32768, false);
-        ggml_build_forward_expand(dg.graph, dg.audio);
-        dec_build += wall_time_s() - ts;
-        ts = wall_time_s();
-        dg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
-        ggml_gallocr_alloc_graph(dg.alloc, dg.graph);
-        dec_alloc += wall_time_s() - ts;
-        dg.n_samp = (int)dg.audio->ne[0];
-        dg.n_ch = (int)dg.audio->ne[1];
-        return dg;
-    };
-    auto free_decode_graph = [&](DecodeGraph& dg) {
-        ggml_gallocr_free(dg.alloc);
-        ggml_free(dg.ctx);
-        dg = DecodeGraph{};
-    };
-    auto run_decode_graph = [&](DecodeGraph& dg, const float* z_src, std::vector<float>& out) {
-        double ts = wall_time_s();
-        ggml_backend_tensor_set(dg.z, z_src, 0, (size_t)sc.latent*dg.T*sizeof(float));
-        set_positions(dg.pos, dg.Ndec);
-        set_swa_bias(dg.mask, sc, dg.Ndec);
-        if (sc.chunk) set_positions(dg.pos2, dg.N2);
-        dec_upload += wall_time_s() - ts;
-        ts = wall_time_s();
-        if (!compute_checked(AE.backend, dg.graph, "SAME decode")) return false;
-        dec_compute += wall_time_s() - ts;
-        ts = wall_time_s();
-        out.resize((size_t)dg.n_samp*dg.n_ch);
-        ggml_backend_tensor_get(dg.audio, out.data(), 0, out.size()*sizeof(float));
-        dec_download += wall_time_s() - ts;
-        return true;
-    };
-
-    const bool can_chunk_decode = decode_chunk_size > 0 && !sc.chunk && T >= decode_chunk_size;
-    if (decode_chunk_size > 0 && sc.chunk)
-        fprintf(stderr, "warning: outer --chunked-decode is only enabled for SAME-L; using monolithic SAME-S decode\n");
-
-    const int n_ch = sc.out_channels / sc.patch_size;
-    const int n_samp = T * sc.patch_size * sc.output_seg;
-    std::vector<float> ab((size_t)n_samp*n_ch, 0.0f);
-    if (params.on_progress) params.on_progress({"decoding", 0, 1, 0.9f});   // decode spans 0.9..1.0
-    if (!can_chunk_decode) {
-        throw_if_cancelled(params.should_cancel);
-        DecodeGraph dg = build_decode_graph(T);
-        const bool decoded = run_decode_graph(dg, host_x.data(), ab);
-        free_decode_graph(dg);
-        if (!decoded) throw_backend_failure();
-        if (params.on_progress) params.on_progress({"decoding", 1, 1, 0.95f});  // match chunked path
-        if (params.should_cancel && params.should_cancel())
-            throw_cancelled_after_frugal_cleanup();
-    } else {
-        const std::vector<ChunkTile> tiles = plan_chunks(T, decode_chunk_size, decode_overlap);
-        fprintf(stderr, "[sa3] chunked SAME-L decode: %zu chunks, size=%d overlap=%d\n",
-                tiles.size(), decode_chunk_size, decode_overlap);
-        DecodeGraph dg = build_decode_graph(decode_chunk_size);
-        std::vector<float> zchunk((size_t)sc.latent * decode_chunk_size);
-        std::vector<float> chunk_audio;
-        const int chunk_samples = decode_chunk_size * ds;
-        bool cancelled = false;
-        for (size_t i = 0; i < tiles.size(); i++) {
-            if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-            const ChunkTile& tl = tiles[i];   // decode stitches in samples: scale the plan by ds
-            for (int t = 0; t < decode_chunk_size; t++)
-                memcpy(&zchunk[(size_t)t*sc.latent], &host_x[(size_t)(tl.src + t)*sc.latent], sc.latent*sizeof(float));
-            if (!run_decode_graph(dg, zchunk.data(), chunk_audio)) break;
-            if (params.on_progress)
-                params.on_progress({"decoding", (int)(i+1), (int)tiles.size(),
-                                    0.9f + 0.1f * (float)(i+1) / (float)tiles.size()});
-            const int target_start = (tl.out + tl.left) * ds;
-            const int copy_count = (tl.right - tl.left) * ds;
-            for (int c = 0; c < n_ch; c++)
-                memcpy(&ab[(size_t)c*n_samp + target_start],
-                       &chunk_audio[(size_t)c*chunk_samples + tl.left * ds],
-                       (size_t)copy_count*sizeof(float));
-            if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-        }
-        free_decode_graph(dg);
-        if (!backend_error.empty())
-            throw_backend_failure();
-        if (cancelled)
-            throw_cancelled_after_frugal_cleanup();
-    }
-    profile_log(prof, "dec_build", dec_build);
-    profile_log(prof, "dec_alloc", dec_alloc);
-    profile_log(prof, "dec_upload", dec_upload);
-    profile_log(prof, "dec_compute", dec_compute);
-    profile_log(prof, "dec_download", dec_download);
-    profile_log(prof, "dec_total", wall_time_s() - t_dec_total);
+    int n_ch = 0, n_samp = 0;
+    std::vector<float> ab = decode_frames(host_x.data(), T, decode_chunk_size, decode_overlap,
+                                          {params.should_cancel, params.on_progress, release_all_for_frugal_cancel},
+                                          n_ch, n_samp);
 
     if (!keep_models) {
         AE.free(); ae_applied_.clear();

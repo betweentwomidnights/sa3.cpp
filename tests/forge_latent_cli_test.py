@@ -62,6 +62,33 @@ def main() -> int:
     run(exe, *common, "--out", tmp / "a2.wav", "--latent-out", tmp / "a2.npy", "--audio-out", tmp / "a2.audio.npy")
     assert np.array_equal(z, np.load(tmp / "a2.npy")) and np.array_equal(a, np.load(tmp / "a2.audio.npy"))
     print("same seed, same files")
+
+    # the codec on its own: no text encoder or DiT involved
+    codec = model_args(models)
+    off = ["--no-peak-normalize", "--no-limiter"]
+    run(exe, *codec, "--decode", tmp / "a.npy", "--audio-out", tmp / "b.audio.npy", *off)
+    b = np.load(tmp / "b.audio.npy")
+    n = a.shape[1]                       # the render is trimmed to the requested length; decode is not
+    assert b.shape[0] == 2 and b.shape[1] == z.shape[1] * 4096, b.shape
+    assert np.abs(a - b[:, :n]).max() <= 1e-6, np.abs(a - b[:, :n]).max()
+    print("decode of a render's latent gives the render")
+
+    run(exe, *codec, "--encode", tmp / "b.audio.npy", "--latent-out", tmp / "c.npy")
+    c = np.load(tmp / "c.npy")
+    assert c.shape == z.shape, (c.shape, z.shape)
+    cos = float((c * z).sum() / (np.linalg.norm(c) * np.linalg.norm(z)))
+    assert cos > 0.8, cos
+    print(f"encode of that audio: cosine {cos:.3f} with the latent it came from")
+
+    # tiled decode and encode agree with themselves on a latent longer than one tile
+    run(exe, *codec, "--decode", tmp / "a.npy", "--audio-out", tmp / "d.audio.npy",
+        "--decode-chunk-size", "32", "--decode-overlap", "8", *off)
+    d = np.load(tmp / "d.audio.npy")
+    assert d.shape == b.shape and np.abs(d - b).max() < 0.2, np.abs(d - b).max()
+
+    bad = run(exe, *codec, "--decode", tmp / "b.audio.npy", "--audio-out", tmp / "x.npy", check=False)
+    assert bad.returncode != 0 and "256" in bad.stderr and not (tmp / "x.npy").exists(), bad.stderr[-500:]
+    print("a file that is not a latent is refused")
     print("forge_latent_cli_test: ok")
     return 0
 

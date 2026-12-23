@@ -68,6 +68,8 @@ int main(int argc, char** argv) {
     const char* wav_p = "song.wav";
     const char* latent_out_p = nullptr;   // --latent-out: the sampled latent as .npy (256, frames)
     const char* audio_out_p = nullptr;    // --audio-out: the audio as float .npy (2, samples)
+    const char* decode_p = nullptr;       // --decode: a latent .npy to turn into audio (no generation)
+    const char* encode_p = nullptr;       // --encode: a float audio .npy (channels, samples) at 44.1 kHz to turn into a latent
     std::vector<std::pair<float,float>> lora_envelope;   // --lora-envelope: strength automation
     std::string lora_envelope_mode = "velocity";         // --lora-envelope-mode velocity|layer
     std::string params_sampler = "auto";                 // --sampler auto|pingpong|euler
@@ -173,6 +175,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--out")    && i+1 < argc) wav_p = argv[++i];
         else if (!strcmp(argv[i], "--latent-out") && i+1 < argc) latent_out_p = argv[++i];
         else if (!strcmp(argv[i], "--audio-out")  && i+1 < argc) audio_out_p = argv[++i];
+        else if (!strcmp(argv[i], "--decode")     && i+1 < argc) decode_p = argv[++i];
+        else if (!strcmp(argv[i], "--encode")     && i+1 < argc) encode_p = argv[++i];
         else if (!strcmp(argv[i], "--init")   && i+1 < argc) init_p = argv[++i];
         else if (!strcmp(argv[i], "--init-noise-level") && i+1 < argc) init_noise_level = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--legacy-schedule")) legacy_schedule = true;
@@ -486,6 +490,27 @@ int main(int argc, char** argv) {
     try {
         sa3::Pipeline pipe;
         pipe.load(paths, cpu_threads);
+        if (decode_p || encode_p) {     // the autoencoder alone
+            sa3::CodecOpts codec;
+            codec.chunk_size = decode_p ? decode_chunk_size : encode_chunk_size;
+            codec.overlap    = decode_p ? decode_overlap    : encode_overlap;
+            if (decode_p) {
+                if (!audio_out_p) throw std::invalid_argument("--decode needs --audio-out");
+                int T = 0, ch = 0, n = 0;
+                const std::vector<float> z = sa3::npy::read_latent(std::filesystem::u8path(decode_p), pipe.latent_channels(), T);
+                const std::vector<float> audio = pipe.decode(z, T, codec, ch, n);
+                sa3::npy::write_planar(std::filesystem::u8path(audio_out_p), audio.data(), ch, n);
+                printf("decoded %d latent frames -> %s\n", T, audio_out_p);
+            } else {
+                if (!latent_out_p) throw std::invalid_argument("--encode needs --latent-out");
+                int ch = 0, n = 0, T = 0;
+                const std::vector<float> audio = sa3::npy::read_planar(std::filesystem::u8path(encode_p), ch, n);
+                const std::vector<float> z = pipe.encode(audio, ch, n, 44100, codec, T);
+                sa3::npy::write_latent(std::filesystem::u8path(latent_out_p), z.data(), T, pipe.latent_channels());
+                printf("encoded %d samples -> %s (%d frames)\n", n, latent_out_p, T);
+            }
+            return 0;
+        }
         sa3::GenResult r = pipe.generate(params);
         double tp = sa3::wall_time_s();
         sa3::write_wav_planar(wav_p, r.samples.data(), r.n_samp, r.n_ch, r.sample_rate);
