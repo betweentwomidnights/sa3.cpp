@@ -221,6 +221,12 @@ continued with encoded silence, as audio2audio pads its source, and a longer one
 
 Fields that contradict each other are refused. So is an output with the name of its input, whatever the case.
 
+## padding mask (`padding_mask`)
+
+`padding_mask: true` leaves the padded frames at the end of the canvas out of attention and guidance, as
+stable_audio_3's `generate()` does; the default is false. Its LatCH-guided path has no such mask, so send false
+with `latch` to match it.
+
 ## choosing the DiT (`--dit`)
 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how
