@@ -178,6 +178,32 @@ lora `name` resolves to `<adapters-dir>/lora-<name>-*.gguf`; a full `"path"` als
 `keep_models: true` to keep the model resident between requests (lower latency, more VRAM); the server
 accounts for changes in adapter paths, strengths, and filters when reusing the DiT.
 
+## latents and float audio (`--work-dir`)
+
+Start the server with `--work-dir DIR` to move latents and float audio through files, for a host that
+edits latents itself. Requests name files **inside** that folder (`[A-Za-z0-9._-]`, not starting with
+`.`), never paths: the server listens on localhost, where any open web page can send it a POST.
+Without `--work-dir` these fields and routes answer 400.
+
+- Latent: `.npy`, shape `(256, frames)`, float32 (float16 accepted on input), the layout
+  `stable_audio_3` uses. It is the sampled latent, before latent loudness processing.
+- Audio: `.npy`, shape `(channels, samples)`, float32 at 44.1 kHz.
+
+| method | path | body / result |
+|---|---|---|
+| `POST` | `/generate` | as above, plus optional `latent_out`, `audio_out`. With `audio_out` the completed poll carries `audio_file` and no `audio_data` |
+| `POST` | `/decode` | `{latent, audio_out, decode_chunk_size=128, decode_overlap=32, keep_models=false}` |
+| `POST` | `/encode` | `{audio, latent_out, sample_rate=44100, encode_chunk_size=128, encode_overlap=32, keep_models=false}` |
+
+`/decode` and `/encode` use only the autoencoder, apply no loudness processing, and are polled like a
+render. A file with the wrong shape or a NaN fails the job and writes nothing.
+
+## choosing the DiT and the sampler
+
+`--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how
+`medium-base` is served. The `sampler` request field takes `auto` (default), `euler` or `pingpong`;
+`auto` picks Euler for a rectified-flow model, including a training-base file.
+
 ## Per-adapter layer filters
 
 Set `layer_filter` on any DiT entry in `loras` or `lora_lanes[].loras`. It excludes that adapter

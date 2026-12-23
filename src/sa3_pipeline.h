@@ -2519,6 +2519,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         std::string dit_objective;
         if (int ok = gguf_find_key(DIT.gguf, "dit.objective"); ok >= 0)
             dit_objective = gguf_get_val_str(DIT.gguf, ok);
+        // The published training-base files carry no dit.objective. An unmodified base is rectified flow,
+        // and ping-pong on it renders without any error and sounds wrong.
+        else if (int tb = gguf_find_key(DIT.gguf, "dit.training_base"); tb >= 0 && gguf_get_val_bool(DIT.gguf, tb))
+            dit_objective = "rectified_flow";
         const bool use_euler = (params.sampler == "euler") ||
             (params.sampler == "auto" && dit_objective == "rectified_flow");
         if (use_euler) {
