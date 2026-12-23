@@ -115,6 +115,15 @@ def main() -> int:
         assert e.shape == z.shape and cos > 0.8, (e.shape, cos)
         print(f"/encode: cosine {cos:.3f}")
 
+        # padding_mask: 3 s of drums sit in a 98-frame canvas of which 97 are valid
+        done = srv.job("/generate", {**render, "padding_mask": True, "latent_out": "m.npy", "audio_out": "m.audio.npy"})
+        m = np.load(work / "m.npy")
+        assert done["status"] == "completed" and m.shape == z.shape and np.isfinite(m).all(), done
+        assert not np.array_equal(m, z), "the padding_mask field does nothing"
+        status, reply = srv.call("POST", "/generate", {**render, "padding_mask": "yes"})
+        assert status == 400 and "padding_mask" in reply["error"], (status, reply)
+        print(f"padding_mask changes the latent by {np.linalg.norm(m - z) / np.linalg.norm(z):.3f}")
+
         # names, never paths
         for path, body in (("/generate", {**render, "latent_out": "../x.npy"}),
                            ("/generate", {**render, "audio_out": str(tmp / "x.npy")}),

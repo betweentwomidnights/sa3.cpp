@@ -208,6 +208,12 @@ Unknown fields, and fields of the wrong type, are refused. A head with several c
 after another. `latch_frames` (optional) is the latent length the curves were made for; a render of any other
 length then fails instead of stretching them.
 
+## padding mask (`padding_mask`)
+
+`padding_mask: true` leaves the padded frames at the end of the canvas out of attention and guidance, as
+stable_audio_3's `generate()` does; the default is false. Its LatCH-guided path has no such mask, so send false
+with `latch` to match it.
+
 ## choosing the DiT and the sampler
 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how

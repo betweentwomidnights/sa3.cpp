@@ -1207,6 +1207,10 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
     params.inpaint_start    = (float)D("inpaint_start", -1.0);
     params.inpaint_end      = (float)D("inpaint_end", -1.0);
     params.duration_padding_sec = (float)D("duration_padding_sec", 6.0);
+    if (yyjson_val* pm = yyjson_obj_get(root, "padding_mask")) {
+        if (!yyjson_is_bool(pm)) { perr = "padding_mask must be true or false"; return false; }
+        params.padding_mask = yyjson_is_true(pm);
+    }
     params.target_n_samp    = I("target_samples", init_path.empty() ? duration_target_samples : 0);
     // clamp to the requested canvas (frames*4096 samples); an unvalidated JSON int would
     // otherwise drive a huge truncation-buffer alloc in Pipeline::generate. 0 = auto.
