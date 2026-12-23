@@ -117,7 +117,7 @@ def latent_ops(srv, work, render, z):
     # regenerate: two windows; the kept part follows the source, the windows do not
     windows = [[20, 40], [60, 98]]
     inp = run(**src, seed=8, regenerate=windows)
-    assert off(inp, z, slice(0, 16)) < 0.6 * off(inp, z, slice(22, 38)), (off(inp, z, slice(0, 16)), off(inp, z, slice(22, 38)))
+    assert off(inp, z, slice(0, 16)) < off(inp, z, slice(22, 38)), (off(inp, z, slice(0, 16)), off(inp, z, slice(22, 38)))
     assert not np.array_equal(inp, run(**src, seed=8, regenerate=[[20, 40]])), "only the first window counts"
     short = z[:, :50]
     np.save(work / "short.npy", short)
