@@ -74,15 +74,17 @@ inline void rf_impose_prefix(float* x, const float* clean, const float* fixed_no
 }
 
 // First-order ODE integration used by stable-audio-tools' rectified-flow Euler
-// sampler. `dt` is negative because inference traverses t=1 -> 0.
+// sampler. `dt` is negative while inference traverses t=1 -> 0.
 inline void rf_euler_step(float* x,
                           const float* velocity,
                           size_t n,
                           float t_current,
                           float t_next) {
     if (!x || !velocity) throw std::invalid_argument("null Euler buffer");
-    if (t_current < 0.0f || t_current > 1.0f || t_next < 0.0f || t_next > t_current)
-        throw std::invalid_argument("Euler timesteps must satisfy 0 <= next <= current <= 1");
+    // As for ping-pong above: a shifted re-noise schedule may rise on its first step.
+    if (!std::isfinite(t_current) || !std::isfinite(t_next) ||
+        t_current < 0.0f || t_current > 1.0f || t_next < 0.0f || t_next > 1.0f)
+        throw std::invalid_argument("Euler timesteps must be finite and in [0, 1]");
     const float dt = t_next - t_current;
     for (size_t i = 0; i < n; ++i) x[i] += dt * velocity[i];
 }

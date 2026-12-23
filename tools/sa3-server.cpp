@@ -1211,6 +1211,40 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
         if (!yyjson_is_bool(pm)) { perr = "padding_mask must be true or false"; return false; }
         params.padding_mask = yyjson_is_true(pm);
     }
+    // A latent as the starting point ("latent_in" itself is read with the other work files).
+    if (yyjson_val* dv = yyjson_obj_get(root, "decode")) {
+        if (!yyjson_is_bool(dv)) { perr = "decode must be true or false"; return false; }
+        params.decode = yyjson_is_true(dv);
+    }
+    if (yyjson_val* rv = yyjson_obj_get(root, "regenerate"); rv && !yyjson_is_null(rv)) {
+        size_t i, n; yyjson_val* it;
+        bool ok = yyjson_is_arr(rv) && yyjson_arr_size(rv) >= 1 && yyjson_arr_size(rv) <= 256;
+        if (ok) yyjson_arr_foreach(rv, i, n, it) {
+            yyjson_val* a = yyjson_arr_get(it, 0); yyjson_val* b = yyjson_arr_get(it, 1);
+            ok = ok && yyjson_is_arr(it) && yyjson_arr_size(it) == 2 && yyjson_is_uint(a) && yyjson_is_uint(b)
+                && yyjson_get_uint(a) < yyjson_get_uint(b) && yyjson_get_uint(b) <= (1u << 20);
+            if (ok) params.regenerate.push_back({(int)yyjson_get_uint(a), (int)yyjson_get_uint(b)});
+        }
+        if (!ok) { perr = "regenerate must be 1 to 256 pairs [from, to) of latent frames, from < to"; return false; }
+    }
+    auto numbers = [&](const char* key, std::vector<float>& out) {
+        yyjson_val* v = yyjson_obj_get(root, key);
+        if (!v || yyjson_is_null(v)) return true;
+        size_t i, n; yyjson_val* it;
+        bool ok = yyjson_is_arr(v) && yyjson_arr_size(v) >= 1 && yyjson_arr_size(v) <= 65536;
+        if (ok) yyjson_arr_foreach(v, i, n, it) {
+            ok = ok && yyjson_is_num(it) && yyjson_get_num(it) >= 0.0 && yyjson_get_num(it) <= 1.0;
+            if (ok) out.push_back((float)yyjson_get_num(it));
+        }
+        if (!ok) perr = std::string(key) + " must be an array of 1 to 65536 numbers from 0 to 1";
+        return ok;
+    };
+    if (!numbers("hold_depth", params.hold_depth) || !numbers("sigmas", params.sigmas)) return false;
+    if (!params.sigmas.empty() && (params.sigmas.size() != (size_t)params.steps + 1 || params.sigmas.front() <= 0.0f ||
+                                   params.sigmas.back() != 0.0f || !std::is_sorted(params.sigmas.rbegin(), params.sigmas.rend()))) {
+        perr = "sigmas must be steps + 1 values that never rise and end at 0";
+        return false;
+    }
     params.target_n_samp    = I("target_samples", init_path.empty() ? duration_target_samples : 0);
     // clamp to the requested canvas (frames*4096 samples); an unvalidated JSON int would
     // otherwise drive a huge truncation-buffer alloc in Pipeline::generate. 0 = auto.
@@ -1566,11 +1600,17 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
                 }
                 return;
             }
+            if (!forge.in_path.empty()) {
+                int T = 0;
+                params.latent_in = sa3::npy::read_latent(forge.in_path, g_pipe->latent_channels(), T);
+            }
             sa3::GenResult r = g_pipe->generate(params);
             if (!forge.latent_path.empty())
                 sa3::npy::write_latent(forge.latent_path, r.latent.data(), r.latent_sample_size, r.latent_channels);
             std::string b64;
-            if (forge.audio_path.empty())
+            if (!params.decode)
+                ;
+            else if (forge.audio_path.empty())
                 b64 = b64_encode(sa3::wav_planar_bytes(r.samples.data(), r.n_samp, r.n_ch, r.sample_rate));
             else
                 sa3::npy::write_planar(forge.audio_path, r.samples.data(), r.n_ch, r.n_samp);
@@ -2272,9 +2312,27 @@ int main(int argc, char** argv) {
         ForgeJob forge;
         bool names_ok = work_name(root, "latent_out", forge.latent_path, forge.latent_name, perr) &&
                         work_name(root, "audio_out", forge.audio_path, forge.audio_name, perr);
-        if (names_ok && !forge.latent_name.empty() && forge.latent_name == forge.audio_name) {
-            perr = "latent_out and audio_out must be different files";
-            names_ok = false;
+        std::string in_name;
+        names_ok = names_ok && work_name(root, "latent_in", forge.in_path, in_name, perr);
+        if (names_ok) {
+            std::error_code ec;
+            if (!forge.latent_name.empty() && forge.latent_name == forge.audio_name)
+                perr = "latent_out and audio_out must be different files";
+            else if (!in_name.empty() && (in_name == forge.latent_name || in_name == forge.audio_name))
+                perr = "the output would overwrite latent_in";
+            else if (!in_name.empty() && !std::filesystem::is_regular_file(forge.in_path, ec))
+                perr = "no such file: " + in_name;
+            else if (!in_name.empty() && !params.init_audio.empty())
+                perr = "latent_in and init_path are two starting points; give one";
+            else if (in_name.empty() && (!params.regenerate.empty() || !params.hold_depth.empty()))
+                perr = "regenerate and hold_depth need latent_in";
+            else if (!params.regenerate.empty() && !params.hold_depth.empty())
+                perr = "regenerate and hold_depth cannot be combined";
+            else if (!params.decode && forge.latent_name.empty())
+                perr = "decode: false needs latent_out, there would be no result";
+            else if (!params.decode && !forge.audio_name.empty())
+                perr = "decode: false makes no audio, so there can be no audio_out";
+            names_ok = perr.empty();
         }
         yyjson_doc_free(doc);
         if (!names_ok) { res.status = 400; res.set_content(json_err(perr), "application/json"); return; }
