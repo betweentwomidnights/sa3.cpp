@@ -33,6 +33,8 @@ def main():
     ap.add_argument("--t", default="0.0,0.2739,0.7455,0.9944")
     ap.add_argument("--loss", help="override the head's loss type")
     ap.add_argument("--backend", default="cpu", choices=("cpu", "gpu"), help="where the C++ head runs")
+    ap.add_argument("--tanh-gelu", action="store_true",
+                    help="give the PyTorch head the C++ GELU approximation, to see arithmetic error alone")
     ap.add_argument("--value", type=float, default=1.0, help="target, in standard deviations above the head's mean")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-rel", type=float, default=1e-3, help="exit 1 if any error is above this")
@@ -43,6 +45,10 @@ def main():
 
     torch.manual_seed(args.seed)
     head = load_latch_from_checkpoint(args.ckpt, device="cpu")
+    if args.tanh_gelu:
+        for m in head.modules():
+            if isinstance(m, torch.nn.GELU):
+                m.approximate = "tanh"
     meta = getattr(head, "metadata", {}) or {}
     loss_type = args.loss or meta.get("loss_type", "mse")
     criterion = _make_latch_criterion(loss_type, meta.get("huber_beta") or 1.0)
