@@ -437,6 +437,11 @@ target_include_directories(sa3-npy-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(sa3-work-dir-test tests/work_dir_test.cpp)
 target_include_directories(sa3-work-dir-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# These two check with assert(); Release defines NDEBUG, which would compile every check away.
+foreach(t sa3-control-signal-test sa3-latch-guidance-test)
+    target_compile_options(${t} PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+endforeach()
+
 if(SA3_BUILD_SAT)
     add_executable(sa3-sat-sampling-test tests/sat_sampling_test.cpp)
     target_link_libraries(sa3-sat-sampling-test PRIVATE sa3_sat)
