@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--frames", type=int, default=216)
     ap.add_argument("--t", default="0.0,0.2739,0.7455,0.9944")
     ap.add_argument("--loss", help="override the head's loss type")
+    ap.add_argument("--backend", default="cpu", choices=("cpu", "gpu"), help="where the C++ head runs")
     ap.add_argument("--value", type=float, default=1.0, help="target, in standard deviations above the head's mean")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-rel", type=float, default=1e-3, help="exit 1 if any error is above this")
@@ -70,7 +71,8 @@ def main():
             loss.backward()
 
             cmd = [args.probe, "--model", args.gguf, "--x", str(tmp / "x.npy"), "--target",
-                   str(tmp / "target.npy"), "--t", repr(t), "--out", str(tmp / "out")]
+                   str(tmp / "target.npy"), "--t", repr(t), "--out", str(tmp / "out"),
+                   "--backend", args.backend]
             if args.loss:
                 cmd += ["--loss", args.loss]
             run = subprocess.run(cmd, capture_output=True, text=True)
