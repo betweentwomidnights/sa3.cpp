@@ -50,7 +50,7 @@ def rename(k):
     if r in direct:
         return direct[r]
     if r == TR+"rotary_pos_emb.inv_freq":
-        return None   # recomputed in C++
+        return None   # recomputed in C++, unless the stored one is rounded (see main)
     if r.startswith(TR+"layers."):
         i, rest = r[len(TR+"layers."):].split(".", 1)
         m = {
@@ -115,6 +115,13 @@ def main():
     w.add_float32("dit.time_min_freq", 0.5)
     w.add_float32("dit.time_max_freq", 10000.0)
     w.add_bool("dit.training_base", args.training_base)
+    raw_cfg = json.loads(Path(args.config).read_text())
+    diffusion = raw_cfg.get("model", {}).get("diffusion", {})
+    obj = (diffusion.get("diffusion_objective") or diffusion.get("objective")
+           or raw_cfg.get("training", {}).get("diffusion_objective"))
+    if not obj:   # without it the engine falls back to ping-pong, which renders a rectified-flow model wrong
+        sys.exit(f"{args.config} names no diffusion_objective")
+    w.add_string("dit.objective", str(obj))
 
     n, skip, nparams = 0, 0, 0
     with safe_open(args.src, framework="numpy") as f:
@@ -123,7 +130,19 @@ def main():
                 continue
             name = rename(k)
             if name is None:
-                skip += 1; continue
+                skip += 1
+                if k == PREF + TR + "rotary_pos_emb.inv_freq":
+                    # A model trained in bf16/fp16 was trained with this rounded table: keep it, as
+                    # exact / stored. Barely visible at 280 frames (measured); the phase error grows
+                    # with position, to about 0.7 rad at 4096.
+                    stored = f.get_tensor(k).astype(np.float64)
+                    exact = 10000.0 ** (-np.arange(len(stored)) / len(stored))
+                    if np.abs(stored / exact - 1).max() > 1e-6:
+                        w.add_tensor("dit.rope_factors", (exact / stored).astype(np.float32))
+                        n += 1
+                        print(f"rotary table differs from the exact one by up to "
+                              f"{np.abs(stored / exact - 1).max():.1e}: kept as dit.rope_factors")
+                continue
             t = np.ascontiguousarray(f.get_tensor(k).astype(np.float32))
             if name in ("dit.pre_conv.weight", "dit.post_conv.weight"):
                 t = t[:, :, 0]   # [256,256,1] -> [256,256]
