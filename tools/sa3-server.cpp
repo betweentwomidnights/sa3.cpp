@@ -1364,6 +1364,52 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
 
     parse_loras(yyjson_obj_get(root, "loras"), params.loras);
 
+    // "latch": [{path, values, raw_units?, weight?, start_pct?, end_pct?, loss?}] -- LatCH guidance. A field
+    // this server does not implement is an error: a guide that silently lost a setting looks like a weak head.
+    if (yyjson_val* arr = yyjson_obj_get(root, "latch"); perr.empty() && arr && !yyjson_is_null(arr)) {
+        if (!yyjson_is_arr(arr) || yyjson_arr_size(arr) > 16) perr = "latch must be an array of at most 16 guides";
+        size_t i, n; yyjson_val* it;
+        if (perr.empty()) yyjson_arr_foreach(arr, i, n, it) {
+            sa3::GenParams::LatchGuideSpec g;
+            const char* key_names[] = {"path", "values", "raw_units", "weight", "start_pct", "end_pct", "loss"};
+            size_t ki, kn; yyjson_val *k, *v;
+            if (!yyjson_is_obj(it)) { perr = "each latch guide must be an object"; break; }
+            yyjson_obj_foreach(it, ki, kn, k, v) {
+                const std::string name = yyjson_get_str(k);
+                if (std::none_of(std::begin(key_names), std::end(key_names), [&](const char* a) { return name == a; }))
+                    perr = "latch: unknown field " + name;
+            }
+            yyjson_val* path = yyjson_obj_get(it, "path");
+            yyjson_val* values = yyjson_obj_get(it, "values");
+            if (!path || !yyjson_is_str(path) || yyjson_get_len(path) == 0) perr = "latch: path is required";
+            else if (!values || !yyjson_is_arr(values) || yyjson_arr_size(values) == 0 || yyjson_arr_size(values) > 65536)
+                perr = "latch: values must be a non-empty array of numbers";
+            if (!perr.empty()) break;
+            g.path = yyjson_get_str(path);
+            size_t vi, vn; yyjson_val* x;
+            yyjson_arr_foreach(values, vi, vn, x) {
+                if (!yyjson_is_num(x)) { perr = "latch: values must be numbers"; break; }
+                g.values.push_back((float)yyjson_get_num(x));
+            }
+            auto num = [&](const char* key, float d) { yyjson_val* f = yyjson_obj_get(it, key); return f && yyjson_is_num(f) ? (float)yyjson_get_num(f) : d; };
+            yyjson_val* raw = yyjson_obj_get(it, "raw_units");
+            g.raw_units = raw && yyjson_is_true(raw);
+            g.weight    = num("weight", 1.0f);
+            g.start_pct = num("start_pct", 0.0f);
+            g.end_pct   = num("end_pct", 1.0f);
+            if (yyjson_val* loss = yyjson_obj_get(it, "loss"); loss && yyjson_is_str(loss)) g.loss_override = yyjson_get_str(loss);
+            if (perr.empty() && !(g.start_pct >= 0.0f && g.start_pct <= g.end_pct && g.end_pct <= 1.0f))
+                perr = "latch: 0 <= start_pct <= end_pct <= 1";
+            if (!perr.empty()) break;
+            params.latch_guides.push_back(std::move(g));
+        }
+    }
+    params.latch_rho      = (float)D("latch_rho", -1.0);      // < 0: the first head's default gain
+    params.latch_mu       = (float)D("latch_mu", -1.0);
+    params.latch_gamma    = (float)D("latch_gamma", 0.3);
+    params.latch_n_iter   = std::max(0, std::min(32, I("latch_n_iter", 4)));
+    params.latch_softclip = (float)D("latch_softclip", 0.0);
+
     // "lora_envelope": [[sec, amount], ...] -- one automation curve for every DiT adapter in "loras"
     if (perr.empty()) parse_points(yyjson_obj_get(root, "lora_envelope"), params.lora_envelope, "lora_envelope");
     if (yyjson_val* mv = yyjson_obj_get(root, "lora_envelope_mode"); mv && yyjson_is_str(mv))

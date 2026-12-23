@@ -171,6 +171,34 @@ def main() -> int:
             status, reply = srv.call("POST", "/generate", {**render, "sampler": "heun"})
             assert status == 400, (status, reply)
             print("base model samples with Euler")
+        head = os.environ.get("SA3_TEST_LATCH")     # a converted rms_energy_bass head (raw units are dB)
+        if head:
+            steer = {**render, "steps": 8, "cfg_scale": 6.0 if base else 1.0}
+
+            def bass_share(name, **latch):
+                done = srv.job("/generate", {**steer, **latch, "latent_out": f"{name}.npy", "audio_out": f"{name}.audio.npy"})
+                assert done["status"] == "completed", done
+                x = np.load(work / f"{name}.audio.npy").mean(0)
+                spec = np.abs(np.fft.rfft(x)) ** 2
+                return float(spec[np.fft.rfftfreq(len(x), 1 / 44100) < 150].sum() / spec.sum()), np.load(work / f"{name}.npy")
+
+            def guide(db):
+                return {"latch": [{"path": head, "values": [db], "raw_units": True, "end_pct": 0.6}]}
+
+            _, plain = bass_share("plain")
+            up, _ = bass_share("up", **guide(-8))
+            down, _ = bass_share("down", **guide(-38))
+            _, off = bass_share("off", **guide(-8), latch_rho=0, latch_mu=0)
+            assert up > down + 0.2, (up, down)
+            assert np.array_equal(off, plain), "guidance at zero gain must change nothing"
+            print(f"LatCH bass head: share below 150 Hz up {up:.2f}, down {down:.2f}")
+            for bad in ({"latch": [{"values": [0]}]}, {"latch": [{"path": head}]}, {"latch": [{"path": head, "values": []}]},
+                        {"latch": [{"path": head, "values": [0], "fade_in_pct": 0.1}]}, {"latch": "bass"}):
+                status, reply = srv.call("POST", "/generate", {**steer, **bad})
+                assert status == 400 and reply.get("error"), (bad, status, reply)
+            done = srv.job("/generate", {**steer, "latch": [{"path": str(tmp / "no-such.gguf"), "values": [0]}]})
+            assert done["status"] == "failed", done
+            print("bad guides are refused")
     finally:
         srv.stop()
 

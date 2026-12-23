@@ -198,6 +198,14 @@ Without `--work-dir` these fields and routes answer 400.
 `/decode` and `/encode` use only the autoencoder, apply no loudness processing, and are polled like a
 render. A file with the wrong shape or a NaN fails the job and writes nothing.
 
+## LatCH guidance (`latch`)
+
+`latch: [{path, values, raw_units=false, weight=1, start_pct=0, end_pct=1, loss?}]` steers a render with
+head GGUFs (`tools/convert_latch.py`). `values` is one number or a curve, in [-1, 1] of the head's range, or
+in the head's own units with `raw_units`. `latch_rho` and `latch_mu` default to the first head's
+`latch.default_gain`; `latch_gamma` (0.3), `latch_n_iter` (4) and `latch_softclip` (0) match the CLI.
+Unknown guide fields are refused.
+
 ## choosing the DiT and the sampler
 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how
