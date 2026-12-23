@@ -32,7 +32,8 @@ def field_value(field):
 
 
 def to_f16(name, ndim):
-    return ndim == 2 and "tokens" not in name
+    # te.secs.lora_*: the engine applies an adapter's seconds_total part on the host, in F32 only
+    return ndim == 2 and "tokens" not in name and not name.startswith("te.secs.lora_")
 
 
 def main():
