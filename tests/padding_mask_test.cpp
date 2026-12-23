@@ -156,6 +156,32 @@ static int test_dit(bool differential) {
     return fails;
 }
 
+// A fine-tune trained in bf16 carries a rounded rotary table (inv_freq), and was trained with it. The
+// file then holds dit.rope_factors = exact / stored per frequency. Reference: factors that turn one rope
+// base into another must equal a model built with that other base.
+static int test_rope_factors() {
+    int fails = 0;
+    TinyDit d(true);
+    const int T = 10;
+    std::vector<float> x((size_t)d.c.io*T), local((size_t)d.c.local_dim*T);
+    for (float& f : x) f = d.rng.normal();
+    for (float& f : local) f = d.rng.normal();
+    const auto plain = d.run(x, local, T, 0);
+    const float base = d.c.rope_base, other = 700.0f;
+    d.c.rope_base = other;
+    const auto want = d.run(x, local, T, 0);
+    d.c.rope_base = base;
+    ggml_tensor* f = d.put("dit.rope_factors", d.c.rot / 2, 0, 0.0f);
+    for (int i = 0; i < d.c.rot / 2; i++) {
+        const float e = -2.0f * (float)i / (float)d.c.rot;
+        ((float*)f->data)[i] = std::pow(base, e) / std::pow(other, e);
+    }
+    const auto got = d.run(x, local, T, 0);
+    fails += expect(max_abs_diff(got.data(), want.data(), got.size()) < 1e-5, "dit.rope_factors replaces the rotary table");
+    fails += expect(max_abs_diff(plain.data(), want.data(), got.size()) > 1e-3, "the rotary table matters here");
+    return fails;
+}
+
 static int test_cfg() {
     int fails = 0;
     const int io = 4, T = 9, V = 6, N = io*T, NV = io*V;
@@ -187,7 +213,7 @@ static int test_valid_frames() {
 }
 
 int main() {
-    int fails = test_dit(true) + test_dit(false) + test_cfg() + test_valid_frames();
+    int fails = test_dit(true) + test_dit(false) + test_rope_factors() + test_cfg() + test_valid_frames();
     if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     std::printf("padding_mask_test: ok\n");
     return 0;

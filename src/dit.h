@@ -250,7 +250,12 @@ inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::
     ggml_tensor* q = qknorm(heads(sl(qkv,0),S), p+"self.q_norm.gamma");
     ggml_tensor* k = qknorm(heads(sl(qkv,1),S), p+"self.k_norm.gamma");
     ggml_tensor* v = heads(sl(qkv,2),S);
-    q = nn::rope_neox(ctx,q,pos,c.rot,c.rope_base); k = nn::rope_neox(ctx,k,pos,c.rot,c.rope_base);
+    // Only in files whose checkpoint stores a rotary table that differs from the exact one, i.e. a
+    // fine-tune trained in half precision (convert_dit.py).
+    const auto rf = W.tensors.find("dit.rope_factors");
+    ggml_tensor* rope_f = rf == W.tensors.end() ? nullptr : rf->second;
+    auto rope = [&](ggml_tensor* a){ return nn::rope_neox(ctx, a, pos, c.rot, c.rope_base, rope_f); };
+    q = rope(q); k = rope(k);
     // Padding mask: the padded frames are always the tail, so attention over the first M tokens is the
     // mask. The tail neither gives nor receives self-attention, as in stable_audio_3's varlen path.
     const int64_t M = n_valid > 0 ? std::min<int64_t>(S, c.mem_tokens + n_valid) : S;
@@ -263,7 +268,7 @@ inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::
     if (c.differential) {
         ggml_tensor* qd = qknorm(heads(sl(qkv,3),S), p+"self.q_norm.gamma");
         ggml_tensor* kd = qknorm(heads(sl(qkv,4),S), p+"self.k_norm.gamma");
-        qd = nn::rope_neox(ctx,qd,pos,c.rot,c.rope_base); kd = nn::rope_neox(ctx,kd,pos,c.rot,c.rope_base);
+        qd = rope(qd); kd = rope(kd);
         o = dit_diff_attn(ctx, toSelf(q),toSelf(k),toSelf(v),toSelf(qd),toSelf(kd), dim, scale, self_mask);
     } else {
         o = single_attn(toSelf(q), toSelf(k), toSelf(v), self_mask);
