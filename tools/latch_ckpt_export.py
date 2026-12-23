@@ -23,6 +23,10 @@ def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None,
     state = data.get("state_dict")
     if not isinstance(state, dict) or not state:
         raise ValueError("checkpoint needs a nonempty 'state_dict'")
+    # Same reading as stable_audio_3's load_latch_from_checkpoint: a Schedule-Free checkpoint's
+    # averaged weights are the model to run, merged over state_dict so the buffers come along.
+    if isinstance(data.get("averaged_state_dict"), dict):
+        state = {**state, **data["averaged_state_dict"]}
 
     in_ch = int(data.get("in_channels") or state["latent_proj.weight"].shape[1])
     dim = int(state["latent_proj.weight"].shape[0])
@@ -30,7 +34,13 @@ def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None,
     depth = len({int(k.split(".")[1]) for k in state if k.startswith("blocks.")})
     mlp_dim = int(state["blocks.0.mlp.0.weight"].shape[0]) if "blocks.0.mlp.0.weight" in state else dim * 4
     freq_dim = int(state["t_embedder.mlp.0.weight"].shape[1]) if "t_embedder.mlp.0.weight" in state else 256
-    t_inj = str(data.get("t_injection") or ("adaln_zero" if "blocks.0.adaLN_mod.1.weight" in state else "concat"))
+    # The rotary buffer's length is the head width / 2; most checkpoints do not store num_heads,
+    # and dim // 64 is wrong for every 256-wide head (8 heads of 32).
+    if "rotary_emb.inv_freq" in state:
+        heads = dim // (2 * int(state["rotary_emb.inv_freq"].shape[0]))
+    else:
+        heads = int(data.get("num_heads") or max(1, dim // 64))
+    t_inj = str(data.get("t_injection") or("adaln_zero" if "blocks.0.adaLN_mod.1.weight" in state else "concat"))
     standardized = bool(data.get("standardized", True))
     std_mean = float(data.get("std_mean", 0.0))
     std_std = float(data.get("std_std", 1.0))
@@ -49,7 +59,7 @@ def export_latch(checkpoint, output, norm_min=None, norm_max=None, unit=None,
         "out_channels": out_ch,
         "dim": dim,
         "depth": depth,
-        "heads": int(data.get("num_heads") or max(1, dim // 64)),
+        "heads": heads,
         "mlp_dim": mlp_dim,
         "freq_dim": freq_dim,
         "standardized": standardized,

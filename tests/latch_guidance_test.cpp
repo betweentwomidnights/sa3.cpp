@@ -4,6 +4,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -80,6 +82,46 @@ int main() {
         assert(noop[0] == 3.0f && noop[1] == 4.0f);
         std::printf("  soft_clip_step (tanh): scale=%.6f ok\n", expected_scale);
     }
+
+    // Values and gradients from stable_audio_3/inference/latch_guided.py:_make_latch_criterion.
+    auto check_ref = [&](const std::string& name, const std::vector<float>& tgt, float ref_loss,
+                         const std::vector<float>& ref_grad) {
+        std::vector<float> g;
+        const float l = sa3::latch_guide::criterion_and_grad(name, p1, tgt, 1, 6, 1.0f, g);
+        float max_err = std::fabs(l - ref_loss);
+        for (size_t i = 0; i < g.size(); i++) max_err = std::max(max_err, std::fabs(g[i] - ref_grad[i]));
+        if (max_err > 1e-5f) {
+            std::fprintf(stderr, "FAIL %s vs python: max_err=%g (loss %.9g, expected %.9g)\n",
+                         name.c_str(), max_err, l, ref_loss);
+            std::exit(1);
+        }
+        std::printf("  %s vs python: max_err=%.2e ok\n", name.c_str(), max_err);
+    };
+    check_ref("bce_logits", {0.0f, 0.2f, 0.8f, 0.5f, 0.4f, 0.1f}, 0.697303772f,
+              {0.09163899f, 0.029590113f, -0.002360831f, 0.02803129f, 0.012503465f, 0.083114609f});
+    check_ref("self_modulated", {2.0f, 2.2f, 2.8f, 2.5f, 1.6f, 2.1f}, 1.370426774f,
+              {-0.166666672f, -0.131264299f, -0.166666672f, -0.166666672f, -0.166666672f, -0.166666672f});
+
+    // A loss this port does not have must fail, not run as something else (cosine_rotinv, chroma_rung1,
+    // band_hinge exist in Python only; a typo must not turn into MSE either).
+    for (const char* bad : {"cosine_rotinv", "smoothl1"}) {
+        bool threw = false;
+        std::vector<float> g;
+        try { sa3::latch_guide::criterion_and_grad(bad, p1, t1, 1, 6, 1.0f, g); }
+        catch (const std::invalid_argument&) { threw = true; }
+        if (!threw || sa3::latch_guide::is_known_loss(bad)) {
+            std::fprintf(stderr, "FAIL unknown loss '%s' was accepted\n", bad);
+            std::exit(1);
+        }
+    }
+    for (const char* ok : {"mse", "smooth_l1", "scalar_pooled", "self_modulated", "cosine",
+                           "cosine_self_modulated", "bce_logits"}) {
+        if (!sa3::latch_guide::is_known_loss(ok)) {
+            std::fprintf(stderr, "FAIL known loss '%s' was rejected\n", ok);
+            std::exit(1);
+        }
+    }
+    std::printf("  unknown loss names: rejected ok\n");
 
     std::printf("latch_guidance_test: ok\n");
     return 0;

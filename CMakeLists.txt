@@ -432,6 +432,9 @@ target_include_directories(sa3-control-signal-test PRIVATE ${CMAKE_CURRENT_SOURC
 add_executable(sa3-latch-guidance-test tests/latch_guidance_test.cpp)
 target_include_directories(sa3-latch-guidance-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+add_executable(sa3-latch-probe tools/sa3-latch-probe.cpp)
+target_link_libraries(sa3-latch-probe PRIVATE sa3)
+
 add_executable(sa3-npy-test tests/npy_test.cpp)
 target_include_directories(sa3-npy-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(sa3-work-dir-test tests/work_dir_test.cpp)

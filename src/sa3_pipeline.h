@@ -2377,6 +2377,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             al.end_step = (int)(gs.end_pct * (float)steps);
             al.scale = sa3::latch_guide::window_scale(sigmas, al.start_step, al.end_step, "alpha");
             al.loss_type = gs.loss_override.empty() ? lc.loss_type : gs.loss_override;
+            if (!sa3::latch_guide::is_known_loss(al.loss_type))   // fail before sampling, not in the middle of it
+                throw std::invalid_argument("latch: unknown loss type '" + al.loss_type + "' for " + gs.path);
             printf("latch: loaded %s (feat=%s, C=%d, T=%d, loss=%s, steps=[%d,%d))\n",
                    gs.path.c_str(), lc.feature_name.c_str(), lc.out_channels, T,
                    al.loss_type.c_str(), al.start_step, al.end_step);

@@ -17,10 +17,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace sa3::latch_guide {
+
+// The loss names criterion_and_grad implements.
+inline bool is_known_loss(const std::string& loss_type) {
+    for (const char* k : {"mse", "smooth_l1", "scalar_pooled", "self_modulated", "cosine",
+                          "cosine_self_modulated", "bce_logits"})
+        if (loss_type == k) return true;
+    return false;
+}
 
 // Compute scalar loss and exact analytical upstream gradient dL/dpred (same shape as pred).
 // Layout: [C, T] flattened as idx = t*C + c (ggml ne = [C, T], channel fastest).
@@ -33,6 +42,16 @@ inline float criterion_and_grad(const std::string& loss_type,
     grad_out.assign(N, 0.0f);
     if (N == 0 || target.size() != N) return 0.0f;
     const float inv_N = 1.0f / (float)N;
+
+    if (loss_type == "bce_logits") {
+        double loss = 0.0;
+        for (size_t i = 0; i < N; i++) {
+            const float p = pred[i], y = target[i];
+            loss += (double)(std::max(p, 0.0f) - p * y + std::log1p(std::exp(-std::fabs(p))));
+            grad_out[i] = (1.0f / (1.0f + std::exp(-p)) - y) * inv_N;
+        }
+        return (float)(loss * (double)inv_N);
+    }
 
     if (loss_type == "mse") {
         double loss = 0.0;
@@ -98,7 +117,8 @@ inline float criterion_and_grad(const std::string& loss_type,
                 const float d = pred[(size_t)t * (size_t)C + (size_t)c] - mu;
                 var += (double)(d * d);
             }
-            const float sd = std::max(0.25f, std::sqrt((float)(var * inv_T)));
+            // torch.std is the unbiased one (T - 1)
+            const float sd = std::max(0.25f, std::sqrt((float)(var / (double)std::max(1, T - 1))));
             double wsum = 0.0;
             std::vector<float> w((size_t)T);
             for (int t = 0; t < T; t++) {
@@ -157,8 +177,7 @@ inline float criterion_and_grad(const std::string& loss_type,
         return (float)(loss * (double)inv_T);
     }
 
-    // Fallback: MSE
-    return criterion_and_grad("mse", pred, target, C, T, beta, grad_out);
+    throw std::invalid_argument("latch: unknown loss type '" + loss_type + "'");
 }
 
 // Soft clip a guidance step vector relative to ||x|| (matches latch_guided.py:_soft_clip_step):
