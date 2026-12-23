@@ -432,6 +432,9 @@ target_include_directories(sa3-control-signal-test PRIVATE ${CMAKE_CURRENT_SOURC
 add_executable(sa3-latch-guidance-test tests/latch_guidance_test.cpp)
 target_include_directories(sa3-latch-guidance-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+add_executable(sa3-npy-test tests/npy_test.cpp)
+target_include_directories(sa3-npy-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
 if(SA3_BUILD_SAT)
     add_executable(sa3-sat-sampling-test tests/sat_sampling_test.cpp)
     target_link_libraries(sa3-sat-sampling-test PRIVATE sa3_sat)
@@ -476,6 +479,7 @@ if(BUILD_TESTING)
     add_test(NAME sa3-set-wide-row-test COMMAND sa3-set-wide-row-test)
     add_test(NAME sa3-control-signal-test COMMAND sa3-control-signal-test)
     add_test(NAME sa3-latch-guidance-test COMMAND sa3-latch-guidance-test)
+    add_test(NAME sa3-npy-test COMMAND sa3-npy-test)
     if(SA3_BUILD_SAT)
         add_executable(sa3-sat-time-stretch-test tests/sat_time_stretch_test.cpp)
         target_link_libraries(sa3-sat-time-stretch-test PRIVATE sa3)
