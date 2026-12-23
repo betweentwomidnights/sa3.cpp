@@ -182,6 +182,8 @@ inline ggml_tensor* dit_diff_attn(ggml_context* ctx, ggml_tensor* q, ggml_tensor
 // One DiT block. x:[dim,S]; context:[dim,Ctx]; gcond:[6*dim] adaLN signal; ones:[1]=1.0.
 // local_cond:[local_dim,T] (inpaint) or nullptr — projected per-block and added to the T real tokens.
 // self_mask: optional additive self-attention bias [S, S] (F16), e.g. the lane isolation bias.
+// n_valid: latent frames that are not padding (0 = all). Frames past it are left out of self-attention
+// and get no feed-forward update.
 // autodiff_safe expands broadcasts and view operands for ggml backward; keep it false for inference
 // so generation retains the original, validated graph and its backend fusion/numerical behavior.
 inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::string& p,
@@ -190,7 +192,8 @@ inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::
                               ggml_tensor* local_cond = nullptr, const DitLora* dl = nullptr,
                               bool autodiff_safe = false, const DitEnv* env = nullptr,
                               ggml_tensor* gcond0 = nullptr, ggml_tensor* context0 = nullptr,
-                              ggml_tensor* self_mask = nullptr, const DitControl* ctrl = nullptr) {
+                              ggml_tensor* self_mask = nullptr, const DitControl* ctrl = nullptr,
+                              int n_valid = 0) {
     const int dim = c.dim, hd = c.head_dim, nh = c.heads;
     const int64_t S = x->ne[1];
     const float scale = 1.0f / sqrtf((float)hd);
@@ -248,15 +251,24 @@ inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::
     ggml_tensor* k = qknorm(heads(sl(qkv,1),S), p+"self.k_norm.gamma");
     ggml_tensor* v = heads(sl(qkv,2),S);
     q = nn::rope_neox(ctx,q,pos,c.rot,c.rope_base); k = nn::rope_neox(ctx,k,pos,c.rot,c.rope_base);
+    // Padding mask: the padded frames are always the tail, so attention over the first M tokens is the
+    // mask. The tail neither gives nor receives self-attention, as in stable_audio_3's varlen path.
+    const int64_t M = n_valid > 0 ? std::min<int64_t>(S, c.mem_tokens + n_valid) : S;
+    auto toSelf = [&](ggml_tensor* a){   // [hd, nh, S] -> [hd, M, nh]
+        return toAttn(M == S ? a : ggml_view_3d(ctx, a, hd, nh, M, a->nb[1], a->nb[2], 0));
+    };
+    if (self_mask && M < S)
+        self_mask = ggml_cont(ctx, ggml_view_2d(ctx, self_mask, M, M, self_mask->nb[1], 0));
     ggml_tensor* o;
     if (c.differential) {
         ggml_tensor* qd = qknorm(heads(sl(qkv,3),S), p+"self.q_norm.gamma");
         ggml_tensor* kd = qknorm(heads(sl(qkv,4),S), p+"self.k_norm.gamma");
         qd = nn::rope_neox(ctx,qd,pos,c.rot,c.rope_base); kd = nn::rope_neox(ctx,kd,pos,c.rot,c.rope_base);
-        o = dit_diff_attn(ctx, toAttn(q),toAttn(k),toAttn(v),toAttn(qd),toAttn(kd), dim, scale, self_mask);
+        o = dit_diff_attn(ctx, toSelf(q),toSelf(k),toSelf(v),toSelf(qd),toSelf(kd), dim, scale, self_mask);
     } else {
-        o = single_attn(toAttn(q), toAttn(k), toAttn(v), self_mask);
+        o = single_attn(toSelf(q), toSelf(k), toSelf(v), self_mask);
     }
+    if (M < S) o = ggml_pad(ctx, o, 0, (int)(S - M), 0, 0);   // zeros for the tail
     o = dit_lin(ctx, W, p+"self.out.weight", o, nullptr, dl, eS);
     x = ggml_add(ctx, autodiff_safe ? ggml_cont(ctx, res) : res, gate(o, g_a));
 
@@ -324,6 +336,8 @@ inline ggml_tensor* dit_block(ggml_context* ctx, const GgufModel& W, const std::
     ggml_tensor* glu  = ggml_view_2d(ctx, f, inner, S, f->nb[1], (size_t)inner*sizeof(float));
     f = ggml_mul(ctx, ggml_cont(ctx, val), ggml_silu(ctx, ggml_cont(ctx, glu)));
     f = dit_lin(ctx, W, p+"ff.out.weight", f, W.get(p+"ff.out.bias"), dl, eS);
+    if (M < S)   // padded frames get no feed-forward update either
+        f = ggml_pad(ctx, ggml_cont(ctx, ggml_view_2d(ctx, f, dim, M, f->nb[1], 0)), 0, (int)(S - M), 0, 0);
     return ggml_add(ctx, autodiff_safe ? ggml_cont(ctx, res) : res, gate(f, g_f));
 }
 
@@ -399,13 +413,14 @@ inline ggml_tensor* dit_forward(ggml_context* ctx, const GgufModel& W, ggml_tens
                                 ggml_tensor* pos, ggml_tensor* ones, const DitConfig& c,
                                 ggml_tensor* local_cond = nullptr, const DitLora* dl = nullptr,
                                 bool autodiff_safe = false, const DitEnv* env = nullptr,
-                                ggml_tensor* self_mask = nullptr, const DitControl* ctrl = nullptr) {
+                                ggml_tensor* self_mask = nullptr, const DitControl* ctrl = nullptr,
+                                int n_valid = 0) {
     if (!dl) env = nullptr;   // nothing to automate
     DitHeadOut h = dit_head(ctx, W, x_in, t_feat, cross, glob, c, dl, autodiff_safe, env);
     ggml_tensor* x = h.x0;
     for (int l = 0; l < c.depth; l++)
         x = dit_block(ctx, W, "dit." + std::to_string(l) + ".", x, h.context, h.gcond, pos, ones, c,
-                      local_cond, dl, autodiff_safe, env, h.gcond0, h.context0, self_mask, ctrl);
+                      local_cond, dl, autodiff_safe, env, h.gcond0, h.context0, self_mask, ctrl, n_valid);
     return dit_tail(ctx, W, x, c, dl, autodiff_safe, env);
 }
 
