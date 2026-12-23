@@ -2295,6 +2295,40 @@ int main(int argc, char** argv) {
         res.set_content("{\"success\":true,\"status\":\"unloaded\",\"loaded\":false}", "application/json");
     });
 
+    // POST /tokenize {text}: how many tokens the text encoder gets, and how many it reads. Loads only the vocabulary.
+    svr.Post("/tokenize", [](const httplib::Request& req, httplib::Response& res) {
+        auto fail = [&res](int status, const std::string& why) { res.status = status; res.set_content(json_err(why), "application/json"); };
+        std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(yyjson_read(req.body.c_str(), req.body.size(), 0), &yyjson_doc_free);
+        yyjson_val* text = doc ? yyjson_obj_get(yyjson_doc_get_root(doc.get()), "text") : nullptr;
+        if (!yyjson_is_str(text)) return fail(400, "text must be a string");
+        static std::mutex mtx;
+        static std::string loaded;
+        static sa3::Tokenizer tok;
+        static int max_length = 0;
+        std::lock_guard<std::mutex> lk(mtx);
+        sa3::ModelPaths paths;
+        std::string err;
+        bool ok;
+        {
+            std::lock_guard<std::mutex> selection_lk(g_selection_mtx);
+            ok = sa3::ModelPaths::resolve(g_models_dir, g_variant, g_encoding, g_t5_encoding, g_ae_encoding, paths, err, g_dit_override);
+        }
+        if (!ok) return fail(409, err);
+        try {
+            if (loaded != paths.tok + "|" + paths.t5) {
+                gguf_init_params params = {/*no_alloc=*/true, /*ctx=*/nullptr};
+                std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(gguf_init_from_file(paths.t5.c_str(), params), &gguf_free);
+                const int64_t key = meta ? gguf_find_key(meta.get(), "t5g.max_length") : -1;
+                if (key < 0) return fail(500, "the text encoder file does not say its length limit");
+                max_length = (int)gguf_get_val_u32(meta.get(), key);
+                tok = sa3::Tokenizer::load(paths.tok.c_str());
+                loaded = paths.tok + "|" + paths.t5;
+            }
+            const size_t n = tok.encode(yyjson_get_str(text)).size();
+            res.set_content("{\"tokens\":" + std::to_string(n) + ",\"max_tokens\":" + std::to_string(max_length) + "}", "application/json");
+        } catch (const std::exception& e) { fail(500, e.what()); }
+    });
+
     // POST /generate: parse + validate on the request thread, then run the generation on a background
     // thread and return {session_id} immediately. The client polls /poll_status/<session_id>.
     svr.Post("/generate", [&adir](const httplib::Request& req, httplib::Response& res) {

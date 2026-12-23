@@ -230,6 +230,10 @@ length then fails instead of stretching them.
 stable_audio_3's `generate()` does; the default is false. Its LatCH-guided path has no such mask, so send false
 with `latch` to match it.
 
+## counting tokens (`POST /tokenize`)
+
+`{text}` gives `{tokens, max_tokens}`: the text encoder reads only the first `max_tokens`.
+
 ## choosing the DiT and the sampler
 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how

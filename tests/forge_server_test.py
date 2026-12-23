@@ -184,6 +184,14 @@ def main() -> int:
 
         latent_ops(srv, work, render, z)
 
+        # the counts the Hugging Face tokenizer of the model gives
+        for text, n in (("", 0), ("drums", 1), ("drum and bass, 174 BPM", 9), ("word " * 400, 401),
+                        ("Ääniä, köyhä öljy – 🎵\nnew line", 16)):
+            status, reply = srv.call("POST", "/tokenize", {"text": text})
+            assert status == 200 and reply["max_tokens"] == 256, reply
+            assert reply["tokens"] == n, (text[:20], reply)
+        assert srv.call("POST", "/tokenize", {"text": 3})[0] == 400
+
         # names, never paths
         for path, body in (("/generate", {**render, "latent_out": "../x.npy"}),
                            ("/generate", {**render, "audio_out": str(tmp / "x.npy")}),
