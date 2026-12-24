@@ -233,6 +233,8 @@ gitlink to its exact commit. Keep every published pin reachable from the public 
 | Metal `DIAG_MASK_INF` | — (see note) | ggml `v0.29.0` (`57e2c2ca`) | `feature/shared-sa3-acestep-v0.17` (PR #24) | `ccf617d2` | CPU, CUDA, Vulkan, Metal |
 | `GGML_METAL_N_CB` | — (Metal setting) | ggml `v0.29.0` (`57e2c2ca`) | `feature/shared-sa3-acestep-v0.17` (PR #25) | `4789417a` | CPU, CUDA, Vulkan, Metal |
 | Upstream 1.2 | — (upstream refresh) | ggml `v1.2.0` (`4b326040`) | `feature/shared-sa3-acestep-v0.17` (PR #26) | `ab697e7b` | CPU, CUDA, Vulkan, Metal |
+| Pre-Volta CUDA graphs | — (CUDA setting) | ggml `v1.2.0` (`4b326040`) | `feature/shared-sa3-acestep-v0.17` (PR #28) | `3957decb` | CPU, CUDA, Vulkan, Metal |
+| CUDA graph partitions | — (optional API) | ggml `v1.2.0` (`4b326040`) | `feature/shared-sa3-acestep-v0.17` (PR #29) | `b0281cbe` | CPU, CUDA, Vulkan, Metal |
 
 The rows from `3d9d897a` on were filled in after the fact, from `git log --first-parent -p -- ggml`.
 The fork branch is where each pin is reachable today. The PR is the ggml PR that brought the commit in.
