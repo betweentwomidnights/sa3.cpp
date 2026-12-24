@@ -79,7 +79,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG || github.ref }}
+          ref: ${{ env.TAG || github.sha }}
           submodules: recursive
 
       # Artifacts rather than actions/cache: a cache from a release branch can't be
@@ -167,7 +167,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG || github.ref }}
+          ref: ${{ env.TAG || github.sha }}
           submodules: recursive
 
       - name: Choose the version
@@ -273,7 +273,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG || github.ref }}
+          ref: ${{ env.TAG || github.sha }}
           submodules: recursive
 
       # The macOS 26 SDK builds the separate Metal tensor library for newer GPUs.
