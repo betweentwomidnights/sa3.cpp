@@ -32,8 +32,10 @@ def field_value(field):
 
 
 def to_f16(name, ndim):
-    # te.secs.lora_*: the engine applies an adapter's seconds_total part on the host, in F32 only
-    return ndim == 2 and "tokens" not in name and not name.startswith("te.secs.lora_")
+    # An adapter's te.secs.* (lora_A/B, or U/V/M_xs for -xs) is applied on the host, in F32 only.
+    # te.secs.weight is the conditioner's own weight, which the engine reads as F16 too.
+    adapter_secs = name.startswith("te.secs.") and name != "te.secs.weight"
+    return ndim == 2 and "tokens" not in name and not adapter_secs
 
 
 def main():
