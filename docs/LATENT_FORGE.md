@@ -42,16 +42,19 @@ server, are Kev's work; this page covers only what is different here.
 
 If you switch from Kev's build to this one, these are the changes you can notice without asking for anything new:
 
-- **`auto` takes Euler for a training-base DiT.** The published `medium-base` GGUF carries no `dit.objective`, and
-  `auto` then chose ping-pong for it: no error, but wrong audio. A file served as the base model now gets Euler.
-- **`tools/convert_dit.py` writes `dit.objective`.** Stable Audio 3's configs call the key `diffusion_objective`; the
-  converter looked for `objective`, so no converted file had it. A config that names none is now refused. DiTs
-  converted with an older version should be converted again.
+- **The sampler is chosen per model.** Upstream samples Stable Audio 3 with ping-pong, which is right for the
+  post-trained models it is made to render; its `*-base` files are published for training. We also render with
+  `medium-base` and with full fine-tunes of it, and those are rectified-flow models that need Euler. So `sampler: auto`,
+  the default here, takes Euler for a DiT that says `rectified_flow` in `dit.objective` or is marked
+  `dit.training_base`, and ping-pong for everything else. The post-trained models sound as they do upstream; a base DiT
+  given with `--dit` does not.
+- **`tools/convert_dit.py` writes `dit.objective`**, from `diffusion_objective` in the model's config, and refuses a
+  config that names none. A full fine-tune converted without it, and not marked as a training base, needs
+  `--sampler euler` or a new conversion.
 - **`tools/convert_dit.py` keeps a rounded rotary table** of models trained in half precision (`dit.rope_factors`).
   Files without it are read as before.
-- **`tools/quantize_gguf.py` leaves an adapter's `te.secs.lora_*` tensors in F32.** The engine refuses them otherwise.
-- **Euler follows a schedule whose first step rises.** The shifted schedule does that when re-noising from a partial
-  level, and it was refused.
+- **`tools/quantize_gguf.py` leaves an adapter's `te.secs.lora_*` tensors in F32.** The engine reads those as F32 only,
+  so an adapter made smaller with this tool did not load.
 - **ggml's fast CPU kernels are on by default** (`GGML_LLAMAFILE`): 1.6 to 2 times faster on a Ryzen 9900X, output
   within 0.02 %. A build folder configured earlier keeps its old setting: use a new one, or pass
   `-DGGML_LLAMAFILE=ON`.
