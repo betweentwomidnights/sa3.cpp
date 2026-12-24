@@ -101,9 +101,11 @@ def main():
         assert build["platform"] == args.expect_platform, build
     if build.get("platform") == "windows-x64" and "build_flavor" in build:
         flavor = build["build_flavor"]
-        assert flavor in {"portable", "cpu-smoke", "gpu-smoke"}, build
+        assert flavor in {"portable", "cpu-smoke", "gpu-smoke", "no-cuda"}, build
         if flavor == "cpu-smoke":
             assert build["backends"] == [] and build["cuda_architecture_policy"] is None, build
+        elif flavor == "no-cuda":
+            assert build["backends"] == ["vulkan"] and build["cuda_architecture_policy"] is None, build
         else:
             assert set(build["backends"]) == {"cuda", "vulkan"}, build
             assert build["cuda_architecture_policy"], build

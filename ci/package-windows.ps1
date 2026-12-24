@@ -22,6 +22,7 @@
 #   ci\package-windows.ps1 -Version v0.1.0 -CpuOnly   # local packaging smoke check
 #   ci\package-windows.ps1 -Version v0.1.0 -CudaArch native  # local GPU smoke check
 #   ci\package-windows.ps1 -Version v0.1.0 -PrebuiltCuda ggml-cuda-bundle
+#   ci\package-windows.ps1 -Version v0.1.0 -NoCuda   # core and Vulkan zips; Vulkan runs on NVIDIA cards too
 #
 # -PrebuiltCuda packages the ggml-cuda.dll and CUDA runtime that
 # ci\build-ggml-cuda.ps1 produced, instead of compiling them and needing the
@@ -32,6 +33,7 @@ param(
     [string]$OutDir = "dist",
     [switch]$SkipTests,
     [switch]$CpuOnly,
+    [switch]$NoCuda,
     [switch]$CudaRuntime,
     [string]$CudaArch = "",
     [string]$PrebuiltCuda = "",
@@ -272,11 +274,12 @@ if ($cmake) {
     }
 }
 if (-not $cmake) { Fail "CMake was not found on PATH or in Visual Studio 2022" }
-if (-not $CpuOnly -and -not $PrebuiltCuda -and -not $env:CUDA_PATH) { Fail "CUDA_PATH is not set; install the CUDA Toolkit" }
+if (-not $CpuOnly -and -not $NoCuda -and -not $PrebuiltCuda -and -not $env:CUDA_PATH) { Fail "CUDA_PATH is not set; install the CUDA Toolkit" }
 if (-not $CpuOnly -and -not $env:VULKAN_SDK) { Fail "VULKAN_SDK is not set; install the Vulkan SDK" }
 if ($CpuOnly -and $CudaArch) { Fail "-CudaArch cannot be used with -CpuOnly" }
 if ($CpuOnly -and $CudaRuntime) { Fail "-CudaRuntime requires a GPU build" }
 if ($PrebuiltCuda -and ($CpuOnly -or $CudaArch -or $CudaRuntime)) { Fail "-PrebuiltCuda cannot be used with -CpuOnly, -CudaArch, or -CudaRuntime" }
+if ($NoCuda -and ($CpuOnly -or $PrebuiltCuda -or $CudaArch -or $CudaRuntime)) { Fail "-NoCuda cannot be used with -CpuOnly, -PrebuiltCuda, -CudaArch, or -CudaRuntime" }
 if ($CudaArch -and $BuildDir -eq "build-dist") { Fail "-CudaArch needs a separate -BuildDir to keep the portable release cache clean" }
 if ($Jobs -lt 1) { Fail "-Jobs must be positive" }
 
@@ -291,7 +294,7 @@ if ($PrebuiltCuda) {
     $cudaVersion = $bundle.cuda
     $cudaMajorMinor = ($cudaVersion -split "\.")[0..1] -join "."
     $cudaMajor = ($cudaVersion -split "\.")[0]
-} elseif (-not $CpuOnly) {
+} elseif (-not $CpuOnly -and -not $NoCuda) {
     $versionJson = Join-Path $env:CUDA_PATH "version.json"
     if (Test-Path $versionJson) {
         $cudaVersion = (Get-Content $versionJson -Raw | ConvertFrom-Json).cuda.version
@@ -307,14 +310,14 @@ Write-Host "sa3.cpp    $(git rev-parse --short HEAD)"
 Write-Host "ggml       $(git -C ggml rev-parse HEAD)"
 Write-Host "version    $Version"
 if (-not $CpuOnly) {
-    Write-Host "cuda       $cudaVersion ($(if ($PrebuiltCuda) { "prebuilt in run $($bundle.run_id)" } else { $env:CUDA_PATH }))"
+    if (-not $NoCuda) { Write-Host "cuda       $cudaVersion ($(if ($PrebuiltCuda) { "prebuilt in run $($bundle.run_id)" } else { $env:CUDA_PATH }))" }
     Write-Host "vulkan     $env:VULKAN_SDK"
 }
 
 # --- build ------------------------------------------------------------------
 
 $gpuBuild = if ($CpuOnly) { "OFF" } else { "ON" }
-$cudaBuild = if ($PrebuiltCuda) { "OFF" } else { $gpuBuild }
+$cudaBuild = if ($PrebuiltCuda -or $NoCuda) { "OFF" } else { $gpuBuild }
 $configure = @(
     "-S", ".", "-B", $buildPath,
     "-G", "Visual Studio 17 2022", "-A", "x64",
@@ -416,10 +419,10 @@ $buildInfo = [ordered]@{
     dirty       = [bool](git status --porcelain --untracked-files=no)
     ggml_commit = (git -C ggml rev-parse HEAD).Trim()
     platform    = "windows-x64"
-    build_flavor = $(if ($CpuOnly) { "cpu-smoke" } elseif ($CudaArch) { "gpu-smoke" } else { "portable" })
-    cuda_architecture_policy = $(if ($CpuOnly) { $null } elseif ($CudaArch) { $CudaArch } else { "ggml-default" })
+    build_flavor = $(if ($CpuOnly) { "cpu-smoke" } elseif ($NoCuda) { "no-cuda" } elseif ($CudaArch) { "gpu-smoke" } else { "portable" })
+    cuda_architecture_policy = $(if ($CpuOnly -or $NoCuda) { $null } elseif ($CudaArch) { $CudaArch } else { "ggml-default" })
     backends    = @()
-    cuda        = $(if ($CpuOnly) { $null } else { $cudaVersion })
+    cuda        = $(if ($CpuOnly -or $NoCuda) { $null } else { $cudaVersion })
     vulkan_sdk  = $(if ($CpuOnly) { $null } else { Split-Path -Leaf $env:VULKAN_SDK })
     msvc_runtime = (Get-Item $vcRuntime[0]).VersionInfo.FileVersion
     built_utc   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -431,7 +434,7 @@ if ($PrebuiltCuda) {
     $buildInfo.ggml_cuda_built_from_commit = $bundle.source_commit
     $buildInfo.ggml_cuda_msvc_toolset = $bundle.msvc_toolset
 }
-if (-not $CpuOnly) { $buildInfo.backends = @("cuda", "vulkan") }
+if (-not $CpuOnly) { $buildInfo.backends = @(if (-not $NoCuda) { "cuda" }) + @("vulkan") }
 [System.IO.File]::WriteAllText(
     (Join-Path $coreDir "BUILD-INFO.json"),
     ($buildInfo | ConvertTo-Json) + "`n",
@@ -453,8 +456,10 @@ foreach ($backend in "cuda", "vulkan") {
     if (Test-Path (Join-Path $coreDir "ggml-$backend.dll")) { Fail "ggml-$backend.dll leaked into the core package" }
 }
 if (-not $CpuOnly) {
-    $cudaDir = Stage "cuda" @("ggml-cuda.dll") $bin
     $vulkanDir = Stage "vulkan" @("ggml-vulkan.dll") $bin
+}
+if (-not $CpuOnly -and -not $NoCuda) {
+    $cudaDir = Stage "cuda" @("ggml-cuda.dll") $bin
 
     $cudartDir = Stage "cudart" @(
         "cudart64_$cudaMajor.dll",
@@ -485,8 +490,10 @@ $archives = [ordered]@{
     "sa3-$Version-windows-x64-core.zip" = $coreDir
 }
 if (-not $CpuOnly) {
-    $archives["sa3-$Version-windows-x64-cuda.zip"] = $cudaDir
     $archives["sa3-$Version-windows-x64-vulkan.zip"] = $vulkanDir
+}
+if (-not $CpuOnly -and -not $NoCuda) {
+    $archives["sa3-$Version-windows-x64-cuda.zip"] = $cudaDir
     $archives["sa3-$Version-windows-x64-standalone.zip"] = $standaloneDir
     if ($CudaRuntime) { $archives["cudart-$cudaMajorMinor-windows-x64.zip"] = $cudartDir }
 }
