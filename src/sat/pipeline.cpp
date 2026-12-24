@@ -156,35 +156,7 @@ std::vector<float> encode_init_audio(const GgufModel& encoder, const GeneratePar
     return latent;
 }
 
-Sampler default_sampler(const std::string& objective) {
-    if (objective == "rf_denoiser") return Sampler::PingPong;
-    if (objective == "v") return Sampler::Dpmpp3mSde;
-    return Sampler::Euler;
-}
-
 } // namespace
-
-const char* sampler_name(Sampler sampler) {
-    switch (sampler) {
-        case Sampler::Auto: return "auto";
-        case Sampler::Euler: return "euler";
-        case Sampler::Dpmpp: return "dpmpp";
-        case Sampler::PingPong: return "pingpong";
-        case Sampler::Dpmpp2mSde: return "dpmpp-2m-sde";
-        case Sampler::Dpmpp3mSde: return "dpmpp-3m-sde";
-    }
-    return "unknown";
-}
-
-Sampler parse_sampler(const std::string& name) {
-    if (name == "auto") return Sampler::Auto;
-    if (name == "euler") return Sampler::Euler;
-    if (name == "dpmpp") return Sampler::Dpmpp;
-    if (name == "pingpong") return Sampler::PingPong;
-    if (name == "dpmpp-2m-sde") return Sampler::Dpmpp2mSde;
-    if (name == "dpmpp-3m-sde") return Sampler::Dpmpp3mSde;
-    throw std::invalid_argument("unknown SAT sampler: " + name);
-}
 
 struct Pipeline::ResidentModels {
     std::unique_ptr<UnigramTokenizer> tokenizer;
@@ -329,10 +301,9 @@ GenerateResult Pipeline::generate(const GenerateParams& params) const {
             result.objective != "v")
             throw std::runtime_error("unsupported SAT diffusion objective");
         result.sampler = params.sampler == Sampler::Auto
-            ? default_sampler(result.objective) : params.sampler;
+            ? sampling::default_sampler(result.objective) : params.sampler;
         const bool v_prediction = result.objective == "v";
-        const bool sde_sampler = result.sampler == Sampler::Dpmpp2mSde ||
-                                 result.sampler == Sampler::Dpmpp3mSde;
+        const bool sde_sampler = sampling::is_sde_sampler(result.sampler);
         if (!v_prediction && sde_sampler)
             throw std::invalid_argument("k-diffusion SDE samplers are not supported by the RF pipeline");
         if (v_prediction && !sde_sampler)
@@ -517,28 +488,16 @@ GenerateResult Pipeline::generate(const GenerateParams& params) const {
                     sampling::v_dpmpp_3m_sde_step(x.data(), denoised.data(), noise.data(),
                                                    latent_n, current, next, v_dpmpp,
                                                    params.sde_eta);
-            } else switch (result.sampler) {
-                case Sampler::Euler:
-                    sampling::rf_euler_step(x.data(), velocity_cond.data(), latent_n,
-                                             current, next);
-                    break;
-                case Sampler::Dpmpp:
-                    sampling::rf_dpmpp_step(x.data(), velocity_cond.data(), latent_n,
-                                             current, next, dpmpp);
-                    break;
-                case Sampler::PingPong:
+            } else {
+                if (result.sampler == Sampler::PingPong) {
                     if (!params.step_noise.empty())
                         std::copy_n(params.step_noise.data() + (size_t)i * latent_n,
                                     latent_n, noise.data());
                     else
                         rng.fill_normal(noise.data(), noise.size());
-                    sampling::rf_pingpong_step(x.data(), velocity_cond.data(), noise.data(),
-                                                latent_n, current, next);
-                    break;
-                case Sampler::Auto:
-                    throw std::logic_error("unresolved SAT sampler");
-                default:
-                    throw std::logic_error("unsupported SAT sampler");
+                }
+                sampling::rf_sampler_step(result.sampler, x.data(), velocity_cond.data(),
+                                          noise.data(), latent_n, current, next, dpmpp);
             }
             if (params.progress) params.progress({i + 1, result.steps, current, next,
                                                   milliseconds});

@@ -54,6 +54,20 @@ To quantize the autoencoder too, add `--ae-encoding q4_k_m`. On Windows, use
 `--t5-encoding`, and `--ae-encoding` choices to the generation tool; their
 defaults and model-resolution rules are documented in [DISTRIBUTION.md](DISTRIBUTION.md).
 
+## Samplers
+
+`--sampler auto|pingpong|euler|dpmpp` picks how the DiT's steps are integrated. `auto`, the
+default, follows the model, as upstream does: `pingpong` for the distilled `medium`, `small-music`
+and `small-sfx`, and `euler` for the base models. Ping-pong on a base model runs without an error
+but sounds wrong. `dpmpp` is upstream's other sampler for the base models.
+
+Base models also need more steps and guidance than the 8 steps and CFG 1 defaults, which suit the
+distilled ones. Upstream's interface starts them at 50 steps and CFG 7:
+
+```bash
+sa3-generate --model medium --encoding q4_k_m --dit models/stable-audio-3-medium-base-dit-1.5B-v1.0-Q4_K_M.gguf --steps 50 --cfg-scale 7 --prompt "neo-classical lofi hiphop, 90 BPM, C# minor" --out song.wav
+```
+
 ## Adapters
 
 `--lora NAME` resolves `lora-NAME-*.gguf` in the adapters directory, which defaults

@@ -65,13 +65,17 @@ enum {
     SA3_DISTRIBUTION_NONE_V1   = 3
 };
 
-/* Samplers for SAT variants (stable-audio-tools checkpoints such as Foundation). SA3 variants
- * ignore this field. AUTO selects the variant's profile sampler. */
+/* AUTO selects the model's own sampler. The two SDE samplers are for SAT variants (Foundation and
+ * other stable-audio-tools checkpoints); SA3 variants treat them as AUTO. EULER, DPMPP and PINGPONG
+ * are for SA3 variants, and libraries before 0.2.10 ignore them there. */
 typedef int32_t sa3_sampler_v1;
 enum {
     SA3_SAMPLER_AUTO_V1         = 0,
     SA3_SAMPLER_DPMPP_2M_SDE_V1 = 1,
-    SA3_SAMPLER_DPMPP_3M_SDE_V1 = 2
+    SA3_SAMPLER_DPMPP_3M_SDE_V1 = 2,
+    SA3_SAMPLER_EULER_V1        = 3,
+    SA3_SAMPLER_DPMPP_V1        = 4,
+    SA3_SAMPLER_PINGPONG_V1     = 5
 };
 
 typedef int32_t sa3_residency_v1;
@@ -265,8 +269,8 @@ typedef struct {
     sa3_cancel_callback_v1 should_cancel;
     void* callback_user;
 
-    /* Appended after the frozen V1 prefix; SAT variants only. Zero selects the profile
-     * default for sampler and sigmas. conditioning_seconds_total zero means
+    /* Appended after the frozen V1 prefix. SA3 variants read only sampler; the rest is for SAT
+     * variants. Zero selects the model's sampler and sigmas. conditioning_seconds_total zero means
      * ceil(duration_seconds); a larger value conditions a longer canvas that is then
      * cropped to duration_seconds (Foundation keybed chunks use this). */
     sa3_sampler_v1 sampler;
@@ -400,7 +404,7 @@ typedef struct sa3_api_v1 {
     ((uint32_t)(offsetof(sa3_progress_v1, fraction) + sizeof(((sa3_progress_v1*)0)->fraction)))
 #define SA3_REQUEST_V1_MIN_SIZE \
     ((uint32_t)(offsetof(sa3_request_v1, callback_user) + sizeof(((sa3_request_v1*)0)->callback_user)))
-/* A request at least this large carries the SAT sampler fields. */
+/* A request at least this large carries the sampler and the other SAT fields. */
 #define SA3_REQUEST_V1_SAT_SIZE \
     ((uint32_t)(offsetof(sa3_request_v1, conditioning_seconds_total) + \
                 sizeof(((sa3_request_v1*)0)->conditioning_seconds_total)))

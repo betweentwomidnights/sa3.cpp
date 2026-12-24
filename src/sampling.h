@@ -8,10 +8,52 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace sa3::sampling {
+
+// Euler, Dpmpp and PingPong integrate rectified-flow velocities. The two SDE samplers are
+// k-diffusion's, for V-prediction models.
+enum class Sampler {
+    Auto,
+    Euler,
+    Dpmpp,
+    PingPong,
+    Dpmpp2mSde,
+    Dpmpp3mSde,
+};
+
+inline const char* sampler_name(Sampler sampler) {
+    switch (sampler) {
+        case Sampler::Auto: return "auto";
+        case Sampler::Euler: return "euler";
+        case Sampler::Dpmpp: return "dpmpp";
+        case Sampler::PingPong: return "pingpong";
+        case Sampler::Dpmpp2mSde: return "dpmpp-2m-sde";
+        case Sampler::Dpmpp3mSde: return "dpmpp-3m-sde";
+    }
+    return "unknown";
+}
+
+inline Sampler parse_sampler(const std::string& name) {
+    for (Sampler sampler : {Sampler::Auto, Sampler::Euler, Sampler::Dpmpp, Sampler::PingPong,
+                            Sampler::Dpmpp2mSde, Sampler::Dpmpp3mSde})
+        if (name == sampler_name(sampler)) return sampler;
+    throw std::invalid_argument("unknown sampler: " + name);
+}
+
+inline bool is_sde_sampler(Sampler sampler) {
+    return sampler == Sampler::Dpmpp2mSde || sampler == Sampler::Dpmpp3mSde;
+}
+
+// The reference defaults: ping-pong only suits distilled (rf_denoiser) models.
+inline Sampler default_sampler(const std::string& objective) {
+    if (objective == "rf_denoiser") return Sampler::PingPong;
+    if (objective == "v") return Sampler::Dpmpp3mSde;
+    return Sampler::Euler;
+}
 
 // stable-audio-tools sample_rf schedule:
 //   logsnr = linspace(logsnr_start, logsnr_end, steps + 1)
@@ -94,9 +136,13 @@ inline void rf_euler_step(float* x,
 struct RfDpmppState {
     std::vector<float> old_denoised;
     float previous_t = 0.0f;
+    // stable_audio_3 clamps both sides of the log-SNR ratio to 1e-10; stable-audio-tools does not
+    // (0). They differ in the second step after t=1.
+    float log_snr_clamp = 0.0f;
 };
 
-inline float rf_log_snr(float t) {
+inline float rf_log_snr(float t, float clamp = 0.0f) {
+    if (clamp > 0.0f) return std::log(std::max(1.0f - t, clamp) / std::max(t, clamp));
     if (t <= 0.0f) return INFINITY;
     if (t >= 1.0f) return -INFINITY;
     return std::log((1.0f - t) / t);
@@ -111,8 +157,10 @@ inline void rf_dpmpp_step(float* x,
                           float t_next,
                           RfDpmppState& state) {
     if (!x || !velocity) throw std::invalid_argument("null DPM++ buffer");
-    if (t_current <= 0.0f || t_current > 1.0f || t_next < 0.0f || t_next >= t_current)
-        throw std::invalid_argument("DPM++ timesteps must satisfy 0 <= next < current <= 1");
+    if (!std::isfinite(t_current) || !std::isfinite(t_next) ||
+        t_current <= 0.0f || t_current > 1.0f || t_next < 0.0f || t_next > 1.0f)
+        throw std::invalid_argument("DPM++ timesteps must be finite, with current in (0, 1] and next in [0, 1]");
+    if (t_next == t_current) return;   // nothing to integrate, and a zero step has no log-SNR ratio
 
     std::vector<float> denoised(n);
     for (size_t i = 0; i < n; ++i) denoised[i] = x[i] - t_current * velocity[i];
@@ -120,14 +168,15 @@ inline void rf_dpmpp_step(float* x,
     if (t_next == 0.0f) {
         std::copy(denoised.begin(), denoised.end(), x);
     } else {
-        const float h = rf_log_snr(t_next) - rf_log_snr(t_current);
+        const float h = rf_log_snr(t_next, state.log_snr_clamp) - rf_log_snr(t_current, state.log_snr_clamp);
         const float x_scale = t_next / t_current;
         const float denoised_scale = -(1.0f - t_next) * std::expm1(-h);
         if (state.old_denoised.size() != n) {
             for (size_t i = 0; i < n; ++i)
                 x[i] = x_scale * x[i] + denoised_scale * denoised[i];
         } else {
-            const float h_last = rf_log_snr(t_current) - rf_log_snr(state.previous_t);
+            const float h_last = rf_log_snr(t_current, state.log_snr_clamp) -
+                                 rf_log_snr(state.previous_t, state.log_snr_clamp);
             const float r = h_last / h;
             const float old_mix = 1.0f / (2.0f * r);
             for (size_t i = 0; i < n; ++i) {
@@ -139,6 +188,18 @@ inline void rf_dpmpp_step(float* x,
     }
     state.old_denoised = std::move(denoised);
     state.previous_t = t_current;
+}
+
+// One rectified-flow update with a resolved sampler. Only ping-pong reads `noise`; only DPM++
+// uses `dpmpp`, which carries over between steps.
+inline void rf_sampler_step(Sampler sampler, float* x, const float* velocity, const float* noise,
+                            size_t n, float t_current, float t_next, RfDpmppState& dpmpp) {
+    switch (sampler) {
+        case Sampler::Euler: rf_euler_step(x, velocity, n, t_current, t_next); return;
+        case Sampler::Dpmpp: rf_dpmpp_step(x, velocity, n, t_current, t_next, dpmpp); return;
+        case Sampler::PingPong: rf_pingpong_step(x, velocity, noise, n, t_current, t_next); return;
+        default: throw std::logic_error(std::string("not a rectified-flow sampler: ") + sampler_name(sampler));
+    }
 }
 
 // k-diffusion's polynomial-in-log-sigma schedule. With rho=1 (the Stable Audio

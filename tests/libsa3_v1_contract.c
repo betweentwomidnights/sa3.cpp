@@ -133,6 +133,16 @@ int main(void) {
     CHECK(api->generate(NULL, &request, &result, &error) == SA3_STATUS_INVALID_ARGUMENT_V1);
     CHECK(result.samples == NULL);
 
+    /* Published values; hosts compile them in. An unknown one fails before the context is read. */
+    CHECK(SA3_SAMPLER_AUTO_V1 == 0 && SA3_SAMPLER_DPMPP_2M_SDE_V1 == 1 && SA3_SAMPLER_DPMPP_3M_SDE_V1 == 2);
+    CHECK(SA3_SAMPLER_EULER_V1 == 3 && SA3_SAMPLER_DPMPP_V1 == 4 && SA3_SAMPLER_PINGPONG_V1 == 5);
+    CHECK(request.sampler == SA3_SAMPLER_AUTO_V1);
+    request.sampler = 99;
+    CHECK(api->generate((sa3_context*)(uintptr_t)1, &request, &result, &error)
+          == SA3_STATUS_INVALID_ARGUMENT_V1);
+    CHECK(strstr(error.message, "unknown sampler") != NULL);
+    request.sampler = SA3_SAMPLER_AUTO_V1;
+
     /* Exercise the public strided walk, not merely its initialized stride. The fake entry placed
      * at the tightly-packed offset has an empty path, while the real second entry at padded stride
      * has a non-finite strength. The expected diagnostic proves the walker reached the latter. A

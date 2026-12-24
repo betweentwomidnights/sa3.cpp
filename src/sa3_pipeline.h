@@ -187,7 +187,7 @@ inline TransformDuration transform_duration(int source_samples, int samples_per_
 
 // Match stable_audio_3/inference/sampling.py: first make a linear schedule from sigma_max to zero,
 // then apply distribution shift, restoring the endpoints. A shifted interior point can exceed
-// sigma_max; the upstream ping-pong sampler accepts that first upward step.
+// sigma_max; the upstream samplers accept that first upward step.
 inline std::vector<float> make_sa3_schedule(int steps, float sigma_max, int seq_len,
                                             const std::string& type,
                                             float p1, float p2, float p3, float p4,
@@ -216,8 +216,23 @@ inline std::vector<float> make_sa3_schedule(int steps, float sigma_max, int seq_
     return schedule;
 }
 
-// Host classifier-free-guidance combine for the rf_denoiser objective, matching models/dit.py
-// 579-619 (the scalar/no-padding-mask case). v_cond/v_uncond are the two velocity predictions and
+// The DiT's training objective. The distilled models carry no key and are rf_denoiser; the published
+// base models are marked only by dit.training_base and are rectified_flow. Ping-pong on a
+// rectified_flow model runs without an error and sounds wrong.
+inline std::string sa3_dit_objective(const GgufModel& dit) {
+    if (gguf_find_key(dit.gguf, "dit.objective") >= 0) return dit.string("dit.objective");
+    const bool base = gguf_find_key(dit.gguf, "dit.training_base") >= 0 && dit.boolean("dit.training_base");
+    return base ? "rectified_flow" : "rf_denoiser";
+}
+
+inline void require_rf_sampler(sampling::Sampler sampler) {
+    if (sampling::is_sde_sampler(sampler))
+        throw std::invalid_argument(std::string(sampling::sampler_name(sampler)) +
+                                    " is for V-prediction models; use auto, pingpong, euler or dpmpp");
+}
+
+// Host classifier-free-guidance combine for the rf_denoiser and rectified_flow objectives, matching
+// models/dit.py 579-619 (the scalar/no-padding-mask case). v_cond/v_uncond are the two velocity predictions and
 // x is the current latent; sigma is the step's t. Writes the guided velocity to v_out. Layout is
 // [io, T] flattened as idx = t*io + c (channel fastest). Callers skip this when cfg_scale == 1.0.
 //   apg_scale: 1.0 = full APG (orthogonal only), 0.0 = vanilla CFG (full diff), else blend.
@@ -776,7 +791,7 @@ struct GenParams {
     float inpaint_start = -1.0f;       // inpaint region in seconds; needs init_audio + a local-cond DiT
     float inpaint_end   = -1.0f;       // also the TOTAL output duration (a short clip can extend)
     // In addition to local inpaint conditioning, pin the source prefix on a
-    // fixed clean/noise trajectory throughout ping-pong sampling. This is
+    // fixed clean/noise trajectory throughout sampling. This is
     // latent-prefix continuation, not output source splicing.
     bool fixed_prefix = false;
 
@@ -825,6 +840,9 @@ struct GenParams {
     // sa3::dist_shift_warp / dist_shift_defaults). The defaults below are the medium model's
     // LogSNR with rate=0, i.e. byte-identical to the previously-hardcoded schedule.
     std::string dist_shift = "LogSNR";   // "LogSNR" | "Flux" | "Full" | "None"
+    // Auto follows the loaded DiT: ping-pong for the distilled models, Euler for the base models
+    // (see sa3_dit_objective). Any rectified-flow sampler can be forced; the SDE ones do not apply.
+    sampling::Sampler sampler = sampling::Sampler::Auto;
     bool legacy_schedule = false;        // opt in to the former shift-then-scale C++ schedule
     float ds_p1 = 2000.0f;  // LogSNR:anchor_length  Flux:min_length  Full:base_shift
     float ds_p2 = -6.2f;    // LogSNR:anchor_logsnr  Flux:max_length  Full:max_shift
@@ -959,6 +977,7 @@ struct GenResult {
     int latent_sample_size = 0;
     float conditioning_seconds_total = 0.0f;
     int conditioning_latent_frames = 0;
+    sampling::Sampler sampler = sampling::Sampler::Auto;   // the one that ran, never Auto
 };
 
 // Holds the loaded models for the life of the process. Move-only (owns the backend + buffers).
@@ -1052,6 +1071,7 @@ private:
     std::vector<std::pair<std::string,float>> ae_applied_;  // what is baked into the live AE_
     T5GemmaConfig tc_{};
     DitConfig     dc_{};
+    sampling::Sampler default_sampler_ = sampling::Sampler::PingPong;   // what Auto means for this DiT
     SameConfig    sc_{};
 };
 
@@ -1072,6 +1092,7 @@ inline void Pipeline::load(const ModelPaths& paths, int cpu_threads, const char*
 
     DIT_ = load_gguf(paths_.dit.c_str(),  backend_);
     dc_  = DitConfig::from(DIT_);
+    default_sampler_ = sampling::default_sampler(sa3_dit_objective(DIT_));
     DIT_.free();
 
     AE_  = load_gguf(paths_.same.c_str(), backend_);
@@ -1101,7 +1122,7 @@ inline Pipeline& Pipeline::operator=(Pipeline&& o) noexcept {
         loaded_ = o.loaded_; nets_resident_ = o.nets_resident_;
         paths_ = std::move(o.paths_); backend_ = o.backend_;
         tok_ = std::move(o.tok_); TE_ = std::move(o.TE_); DIT_ = std::move(o.DIT_); AE_ = std::move(o.AE_);
-        CD_ = std::move(o.CD_); tc_ = o.tc_; dc_ = o.dc_; sc_ = o.sc_;
+        CD_ = std::move(o.CD_); tc_ = o.tc_; dc_ = o.dc_; default_sampler_ = o.default_sampler_; sc_ = o.sc_;
         // adapter state: FunctionalLora is raw handles, so the source is reset rather than freed
         free_dit_passes(); dit_functional_.free();
         dit_loras_ = std::move(o.dit_loras_); dit_merged_ = o.dit_merged_;
@@ -1176,6 +1197,9 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         throw std::invalid_argument("conditioning_seconds_total and inpaint_padding_sec must be finite and non-negative");
     if (params.rng != "mt19937" && params.rng != "torch-cuda")
         throw std::invalid_argument("rng must be mt19937 or torch-cuda");
+    const sampling::Sampler sampler = params.sampler == sampling::Sampler::Auto
+        ? default_sampler_ : params.sampler;
+    sa3::require_rf_sampler(sampler);
     if (params.fixed_prefix && (!has_init || !inpaint || !std::isfinite(inpaint_start) || inpaint_start < 0.0f))
         throw std::invalid_argument("fixed_prefix requires init audio and a non-negative inpaint_start");
     auto release_all_for_frugal_cancel = [&]() {
@@ -1689,9 +1713,14 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
     }
 
+    if (sampler != sampling::Sampler::PingPong)
+        printf("sampler: %s\n", sampling::sampler_name(sampler));
+
     // ---------- noise (audio2audio: noise = init*(1-sigma_max) + noise*sigma_max) ----------
     std::vector<float> host_x(N);
-    std::vector<float> stepnoise((size_t)steps*N);
+    // Fresh noise per step, for ping-pong only; the other samplers draw none, as upstream.
+    const int noise_steps = sampler == sampling::Sampler::PingPong ? steps : 0;
+    std::vector<float> stepnoise((size_t)noise_steps*N);
     std::vector<float> prefix_noise((size_t)prefix_tokens * dc.io);
     if (params.rng == "torch-cuda") {
         // torch draws [io, T] in C order; the latent here is time-major [T, io]
@@ -1704,7 +1733,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         };
         draw(host_x.data(), T);
         if (params.fixed_prefix) draw(prefix_noise.data(), prefix_tokens);   // randn_like(prefix data)
-        for (int i = 0; i < steps; i++) draw(stepnoise.data() + (size_t)i*N, T);
+        for (int i = 0; i < noise_steps; i++) draw(stepnoise.data() + (size_t)i*N, T);
     } else {
         sa3::Rng rng(seed);
         rng.fill_normal(host_x.data(), N);
@@ -1879,7 +1908,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         free_dit_passes();
     }
 
-    // ---------- DiT ping-pong ----------
+    // ---------- DiT sampling ----------
     const int S = dc.mem_tokens + T;
     const double t_dit_total = wall_time_s();
     ggml_context_ptr graph_context(ggml_init({(size_t)512 * 1024 * 1024, nullptr, true}));
@@ -2017,6 +2046,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     std::vector<int32_t> posb(S); for (int i = 0; i < S; i++) posb[i] = i;
     const float one = 1.0f;
     std::vector<float> tf, vbuf(N), vbuf_unc, vcfg;   // vbuf = conditioned velocity; vcfg = guided (CFG)
+    sampling::RfDpmppState dpmpp;
+    dpmpp.log_snr_clamp = 1e-10f;   // stable_audio_3's sample_flow_dpmpp
     double dit_upload = 0.0, dit_compute = 0.0, dit_download_update = 0.0;
     bool dit_cancelled = false;
     for (int i = 0; i < steps; i++) {
@@ -2080,9 +2111,9 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
         parity.put("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
         parity.put("step" + std::to_string(i) + "_v.f32", v_use, (size_t)N);
-        sa3::sampling::rf_pingpong_step(host_x.data(), v_use,
-                                        stepnoise.data() + (size_t)i*N, (size_t)N,
-                                        tcur, tnext);
+        sampling::rf_sampler_step(sampler, host_x.data(), v_use,
+                                  noise_steps ? stepnoise.data() + (size_t)i*N : nullptr,
+                                  (size_t)N, tcur, tnext, dpmpp);
         if (params.fixed_prefix)
             sa3::sampling::rf_impose_prefix(host_x.data(), z_init.data(), prefix_noise.data(),
                                             prefix_noise.size(), tnext);
@@ -2288,6 +2319,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     r.latent_sample_size = T;
     r.conditioning_seconds_total = conditioned_secs;
     r.conditioning_latent_frames = schedule_frames;
+    r.sampler = sampler;
     return r;
 }
 

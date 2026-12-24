@@ -467,7 +467,8 @@ sa3_status_v1 generate_sat_v1(sa3_context* context, const sa3_request_v1* reques
     }
     if (sampler != SA3_SAMPLER_AUTO_V1 && sampler != SA3_SAMPLER_DPMPP_2M_SDE_V1 &&
         sampler != SA3_SAMPLER_DPMPP_3M_SDE_V1)
-        return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1, "unknown SAT sampler");
+        return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1,
+                       "SAT variants take the auto, DPM++ 2M SDE or DPM++ 3M SDE sampler");
     if (!std::isfinite(sigma_min) || !std::isfinite(sigma_max) || sigma_min < 0.0f ||
         sigma_max < 0.0f || (sigma_min > 0.0f && sigma_max > 0.0f && sigma_min >= sigma_max))
         return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1,
@@ -649,6 +650,20 @@ sa3_status_v1 v1_read_lanes(const sa3_request_v1* request, sa3::GenParams& lanes
     return SA3_STATUS_OK_V1;
 }
 
+/// An SA3 variant's sampler. The SDE values predate SA3 support and were ignored here, so hosts
+/// that set them for every variant keep getting the model's own sampler.
+bool v1_sa3_sampler(sa3_sampler_v1 sampler, sa3::sampling::Sampler& out) {
+    switch (sampler) {
+        case SA3_SAMPLER_AUTO_V1:
+        case SA3_SAMPLER_DPMPP_2M_SDE_V1:
+        case SA3_SAMPLER_DPMPP_3M_SDE_V1: out = sa3::sampling::Sampler::Auto; return true;
+        case SA3_SAMPLER_EULER_V1:        out = sa3::sampling::Sampler::Euler; return true;
+        case SA3_SAMPLER_DPMPP_V1:        out = sa3::sampling::Sampler::Dpmpp; return true;
+        case SA3_SAMPLER_PINGPONG_V1:     out = sa3::sampling::Sampler::PingPong; return true;
+        default: return false;
+    }
+}
+
 sa3_status_v1 v1_generate_body(sa3_context* context,
                                     const sa3_request_v1* request,
                                     sa3_result_v1* result,
@@ -786,6 +801,10 @@ sa3_status_v1 v1_generate_body(sa3_context* context,
     } catch (const std::bad_alloc&) {
         return fail_v1(error, SA3_STATUS_OUT_OF_MEMORY_V1, "out of memory preparing adapters");
     }
+
+    if (has_v1_size(request, SA3_REQUEST_V1_SAT_SIZE) &&
+        !v1_sa3_sampler(request->sampler, p.sampler))
+        return fail_v1(error, SA3_STATUS_INVALID_ARGUMENT_V1, "unknown sampler");
 
     // Request arguments are fully validated before the opaque context is first dereferenced.
 #ifdef SA3_LIBSA3_WITH_SAT

@@ -135,6 +135,7 @@ struct Job {
     int prefix_latent_tokens = 0, latent_sample_size = 0;
     float conditioning_seconds_total = 0.0f;
     int conditioning_latent_frames = 0;
+    std::string sampler;
     std::string error;
     uint64_t seed = 0;
     double   created = 0.0;
@@ -1272,6 +1273,16 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
     params.cfg_interval_min  = (float)D("cfg_interval_min", 0.0);
     params.cfg_interval_max  = (float)D("cfg_interval_max", 1.0);
 
+    if (yyjson_val* v = yyjson_obj_get(root, "sampler"); v && !yyjson_is_null(v)) {
+        try {
+            params.sampler = sa3::sampling::parse_sampler(yyjson_is_str(v) ? yyjson_get_str(v) : "");
+            sa3::require_rf_sampler(params.sampler);
+        } catch (const std::invalid_argument&) {
+            perr = "sampler must be auto, pingpong, euler or dpmpp";
+            return false;
+        }
+    }
+
     params.dist_shift       = S("dist_shift", "LogSNR");
     sa3::dist_shift_defaults(params.dist_shift, params.ds_p1, params.ds_p2, params.ds_p3, params.ds_p4);
     if (yyjson_val* dsp = yyjson_obj_get(root, "dist_shift_params"); dsp && yyjson_is_arr(dsp)) {
@@ -1456,6 +1467,7 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
                 it->second.latent_sample_size = r.latent_sample_size;
                 it->second.conditioning_seconds_total = r.conditioning_seconds_total;
                 it->second.conditioning_latent_frames = r.conditioning_latent_frames;
+                it->second.sampler = sa3::sampling::sampler_name(r.sampler);
                 it->second.splice_json = "{\"splice_applied\":" + std::string(r.splice.applied ? "true" : "false")
                     + ",\"splice_end_seconds\":" + json_num(r.splice.splice_end_seconds)
                     + ",\"splice_xfade_applied\":" + json_num(r.splice.xfade_applied)
@@ -2225,6 +2237,7 @@ int main(int argc, char** argv) {
         int prefix_latent_tokens = 0, latent_sample_size = 0;
         float conditioning_seconds_total = 0.0f;
         int conditioning_latent_frames = 0;
+        std::string sampler;
         uint64_t seed = 0;
         std::string audio_b64;
         std::string loudness_json;
@@ -2253,6 +2266,7 @@ int main(int argc, char** argv) {
             latent_sample_size = j.latent_sample_size;
             conditioning_seconds_total = j.conditioning_seconds_total;
             conditioning_latent_frames = j.conditioning_latent_frames;
+            sampler = j.sampler;
 
             if (j.status == "completed") {
                 if (consume) {
@@ -2286,7 +2300,8 @@ int main(int argc, char** argv) {
                     ",\"prefix_latent_tokens\":" + std::to_string(prefix_latent_tokens) +
                     ",\"latent_sample_size\":" + std::to_string(latent_sample_size) +
                     ",\"conditioning_seconds_total\":" + json_num(conditioning_seconds_total) +
-                    ",\"conditioning_latent_frames\":" + std::to_string(conditioning_latent_frames) + "}";
+                    ",\"conditioning_latent_frames\":" + std::to_string(conditioning_latent_frames) +
+                    ",\"sampler\":\"" + sampler + "\"}";
         if (status == "failed")
             body += ",\"error\":\"" + json_escape(error) + "\"";
         body += "}";

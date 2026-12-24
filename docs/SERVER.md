@@ -127,6 +127,10 @@ completed audio once and immediately remove that job from server memory. complet
   "apg_scale": 1.0,             // 1.0 = full APG (orthogonal), 0.0 = vanilla CFG, else blend
   "cfg_norm_threshold": 0.0,    // >0 clamps the guidance-delta L2 norm
 
+  // "auto" (default) is the loaded model's own: "pingpong" for the distilled models. "euler" and
+  // "dpmpp" are also accepted; any other value is a 400. meta.sampler reports the one that ran:
+  "sampler": "auto",
+
   // sampling-schedule distribution shift (optional) — mirrors the official SA3 gradio selector.
   // default "LogSNR" reproduces the prior schedule exactly. dist_shift_params overrides the 4
   // per-type params (meaning depends on type); omit it to use that type's defaults:

@@ -171,6 +171,75 @@ int main() {
         std::printf("init encode: %d early stops checked tile-for-tile\n", checked);
     }
 
+    // Samplers against the reference implementations: the expected values come from running
+    // stable_audio_3's and stable-audio-tools' own functions on v = 0.5x + 0.3 - t in float64.
+    {
+        using sa3::sampling::Sampler;
+        auto integrate = [](Sampler sampler, float clamp, const std::vector<float>& sigmas) {
+            std::vector<float> x = {1.0f, -2.0f, 0.25f}, v(3);
+            sa3::sampling::RfDpmppState dpmpp;
+            dpmpp.log_snr_clamp = clamp;
+            for (size_t i = 0; i + 1 < sigmas.size(); ++i) {
+                for (size_t j = 0; j < 3; ++j) v[j] = 0.5f * x[j] + 0.3f - sigmas[i];
+                sa3::sampling::rf_sampler_step(sampler, x.data(), v.data(), nullptr, 3,
+                                               sigmas[i], sigmas[i + 1], dpmpp);
+            }
+            return x;
+        };
+        auto matches = [](const std::vector<float>& got, const std::vector<double>& want) {
+            for (size_t j = 0; j < want.size(); ++j)
+                if (!(std::fabs(got[j] - want[j]) < 2e-6)) return false;
+            return true;
+        };
+        const std::vector<float> full = {1.0f, 0.9f, 0.6f, 0.3f, 0.0f};
+        const std::vector<float> rising = {0.85f, 0.9f, 0.5f, 0.2f, 0.0f};   // a shifted init-noise start
+        expect(matches(integrate(Sampler::Euler, 0.0f, full), {0.832957500, -0.917298750, 0.395393438}),
+               "Euler must match stable_audio_3");
+        expect(matches(integrate(Sampler::Euler, 0.0f, rising), {0.828070000, -1.053830000, 0.357595000}),
+               "Euler must accept a rising first step");
+        expect(matches(integrate(Sampler::Dpmpp, 1e-10f, full), {0.803837255, -0.966273708, 0.361309514}),
+               "DPM++ must match stable_audio_3 from t=1");
+        expect(matches(integrate(Sampler::Dpmpp, 0.0f, full), {0.805010388, -0.964300710, 0.362682614}),
+               "unclamped DPM++ must match stable-audio-tools from t=1");
+        expect(matches(integrate(Sampler::Dpmpp, 1e-10f, rising), {0.748813268, -1.191079463, 0.263840085}),
+               "DPM++ must accept a rising first step");
+        const std::vector<float> still = integrate(Sampler::Dpmpp, 1e-10f, {1.0f, 0.9f, 0.9f, 0.6f, 0.3f, 0.0f});
+        expect(matches(still, {0.803837255, -0.966273708, 0.361309514}), "a repeated timestep must change nothing");
+
+        bool threw = false;
+        try { integrate(Sampler::Dpmpp3mSde, 0.0f, full); } catch (const std::logic_error&) { threw = true; }
+        expect(threw, "a V-prediction sampler must not integrate rectified-flow velocities");
+    }
+
+    // Sampler names and the default each model gets.
+    {
+        using sa3::sampling::Sampler;
+        for (Sampler s : {Sampler::Auto, Sampler::Euler, Sampler::Dpmpp, Sampler::PingPong,
+                          Sampler::Dpmpp2mSde, Sampler::Dpmpp3mSde})
+            expect(sa3::sampling::parse_sampler(sa3::sampling::sampler_name(s)) == s,
+                   std::string("sampler name round-trip: ") + sa3::sampling::sampler_name(s));
+        for (const char* bad : {"eular", "", "Euler"}) {
+            bool threw = false;
+            try { (void)sa3::sampling::parse_sampler(bad); } catch (const std::invalid_argument&) { threw = true; }
+            expect(threw, std::string("unknown sampler must be rejected: '") + bad + "'");
+        }
+        bool threw = false;
+        try { sa3::require_rf_sampler(Sampler::Dpmpp2mSde); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "SA3 must reject the SDE samplers");
+
+        sa3::GgufModel dit;
+        dit.gguf = gguf_init_empty();
+        auto model_default = [&] { return sa3::sampling::default_sampler(sa3::sa3_dit_objective(dit)); };
+        expect(model_default() == Sampler::PingPong, "a distilled DiT defaults to ping-pong");
+        gguf_set_val_bool(dit.gguf, "dit.training_base", false);
+        expect(model_default() == Sampler::PingPong, "training_base=false defaults to ping-pong");
+        gguf_set_val_bool(dit.gguf, "dit.training_base", true);
+        expect(model_default() == Sampler::Euler, "a base DiT defaults to Euler");
+        gguf_set_val_str(dit.gguf, "dit.objective", "rf_denoiser");
+        expect(model_default() == Sampler::PingPong, "dit.objective decides when present");
+        dit.free();
+    }
+
     if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     std::printf("OK\n");
     return 0;
