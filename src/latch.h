@@ -181,6 +181,21 @@ struct LatchTimeCache {
     }
 };
 
+struct LatchRunner;
+
+// The working memory of LatCH graphs. A backward pass keeps every layer's activations, more than a gigabyte for a
+// medium head at 47 s, but heads run one after another, so all heads of a render can share one block.
+struct LatchMemory {
+    ggml_gallocr_t alloc = nullptr;
+    const LatchRunner* owner = nullptr;      // whose graph lies in the block now
+
+    LatchMemory() = default;
+    LatchMemory(const LatchMemory&) = delete;
+    LatchMemory& operator=(const LatchMemory&) = delete;
+    ~LatchMemory() { if (alloc) ggml_gallocr_free(alloc); }
+    size_t size() const { return alloc ? ggml_gallocr_get_buffer_size(alloc, 0) : 0; }
+};
+
 // Compiled forward+backward graph for a single adaln_zero LatCH head at sequence length T.
 struct LatchRunner {
     GgufModel W;
@@ -189,7 +204,7 @@ struct LatchRunner {
     int T = 0;
 
     ggml_context* ctx = nullptr;
-    ggml_gallocr_t alloc = nullptr;
+    std::shared_ptr<LatchMemory> memory;
     ggml_cgraph* gf_fwd = nullptr;
     ggml_cgraph* gf_bwd = nullptr;
 
@@ -205,8 +220,9 @@ struct LatchRunner {
     ~LatchRunner() { reset_graph(); }
 
     void reset_graph() {
-        if (alloc) { ggml_gallocr_free(alloc); alloc = nullptr; }
-        if (ctx)   { ggml_free(ctx); ctx = nullptr; }
+        if (memory && memory->owner == this) memory->owner = nullptr;
+        memory.reset();
+        if (ctx) { ggml_free(ctx); ctx = nullptr; }
         gf_fwd = gf_bwd = nullptr;
     }
 
@@ -218,8 +234,26 @@ struct LatchRunner {
         tcache.init(W, cfg);
     }
 
-    void build(int latent_T) {
+    // Lay this head's graph into the block, unless it is still there. Every tensor of `ctx` lives only in the block
+    // (the weights have a context of their own), so another head's use of it leaves nothing to keep.
+    void claim() {
+        if (memory->owner == this) return;
+        for (ggml_tensor* t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            t->data = nullptr;
+            t->buffer = nullptr;
+            t->extra = nullptr;
+        }
+        memory->owner = nullptr;
+        if (!memory->alloc) memory->alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(W.backend));
+        if (!memory->alloc || !ggml_gallocr_alloc_graph(memory->alloc, gf_bwd))
+            throw std::runtime_error("latch.h: not enough memory for the steering graph");
+        memory->owner = this;
+    }
+
+    // `shared`: the block to work in, together with other heads that run on the same backend; none: one of its own.
+    void build(int latent_T, std::shared_ptr<LatchMemory> shared = nullptr) {
         reset_graph();
+        memory = shared ? std::move(shared) : std::make_shared<LatchMemory>();
         T = latent_T;
         const int D = cfg.dim, H = cfg.heads, HD = cfg.head_dim;
         const float scale = 1.0f / std::sqrt((float)HD);
@@ -307,13 +341,12 @@ struct LatchRunner {
         if (!grad_x) throw std::runtime_error("latch.h: failed to obtain grad_x from backward graph");
         ggml_set_output(grad_x);
 
-        alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(W.backend));
-        if (!alloc || !ggml_gallocr_alloc_graph(alloc, gf_bwd))
-            throw std::runtime_error("latch.h: gallocr allocation failed");
+        claim();
     }
 
     // Forward-only prediction: x_host [in_channels, T] -> pred_out [out_channels, T].
     void forward(const std::vector<float>& x_host, float t, std::vector<float>& pred_out) {
+        claim();
         std::vector<int32_t> pos_h((size_t)T);
         for (int i = 0; i < T; i++) pos_h[(size_t)i] = i;
         const float one = 1.0f;
@@ -330,6 +363,7 @@ struct LatchRunner {
     // VJP backward pass given upstream dL/dpred: returns grad_x [in_channels, T].
     void backward_vjp(const std::vector<float>& x_host, float t,
                       const std::vector<float>& upstream_grad, std::vector<float>& grad_x_out) {
+        claim();
         std::vector<int32_t> pos_h((size_t)T);
         for (int i = 0; i < T; i++) pos_h[(size_t)i] = i;
         const float one = 1.0f;

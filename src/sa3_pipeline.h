@@ -2446,11 +2446,12 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     };
     std::vector<ActiveLatch> latches;
     if (!params.latch_guides.empty()) {
+        auto latch_memory = std::make_shared<sa3::LatchMemory>();
         for (const auto& gs : params.latch_guides) {
             ActiveLatch al;
             al.runner = std::make_unique<sa3::LatchRunner>();
             al.runner->load(gs.path, DIT.backend);
-            al.runner->build(T);
+            al.runner->build(T, latch_memory);
             const auto& lc = al.runner->cfg;
             std::vector<float> mapped(gs.values.size());
             for (size_t k = 0; k < gs.values.size(); k++) {
@@ -2642,6 +2643,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     profile_log(prof, "dit_get_update", dit_download_update);
     profile_log(prof, "dit_total", wall_time_s() - t_dit_total);
     alloc_dit.reset();
+    latches.clear();                               // the decoder needs the room
     graph_context.reset();
     if (!keep_models) { DIT.free(); dit_loras_.clear(); dit_merged_ = false;
                        dit_functional_.free(); dit_adapters_.clear(); free_dit_passes(); }   // DiT gone -> next gen reloads a clean base
