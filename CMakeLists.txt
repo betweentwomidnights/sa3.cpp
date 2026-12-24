@@ -88,6 +88,13 @@ if(SA3_HIP)
     set(GGML_HIP ON CACHE BOOL "" FORCE)
 endif()
 
+# Fast CPU matrix kernels. Standalone ggml leaves them out unless asked (llama.cpp asks); they make
+# CPU renders 1.6-2x faster on a Ryzen 9900X. -DGGML_LLAMAFILE=OFF still turns them off, and a build
+# folder configured before this line keeps its old OFF until that option is passed or the folder is new.
+if(NOT DEFINED GGML_LLAMAFILE_DEFAULT)
+    set(GGML_LLAMAFILE_DEFAULT ON)
+endif()
+
 # The pinned SA3 ggml fork carries the small autodiff/backend patch stack documented in
 # docs/GGML_FORK.md; the model itself still uses standard ggml operations.
 # Fresh checkouts that were not cloned with --recurse-submodules have an empty ggml/.
