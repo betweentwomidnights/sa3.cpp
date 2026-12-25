@@ -1897,6 +1897,9 @@ int main(int argc, char** argv) {
         if (!valid_model_variant(variant) || !valid_model_encoding(encoding)) {
             res.status = 400; res.set_content(json_err("unknown model variant or DiT tier"), "application/json"); return;
         }
+        if (!g_dit_override.empty()) {      // it would be loaded in place of the chosen model's own
+            res.status = 409; res.set_content(json_err("the server was started with --dit, which fixes the model"), "application/json"); return;
+        }
         std::string t5_encoding, ae_encoding;
         { std::lock_guard<std::mutex> lk(g_selection_mtx); t5_encoding = g_t5_encoding; ae_encoding = g_ae_encoding; }
         sa3::ModelPaths paths;
