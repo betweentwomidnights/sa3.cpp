@@ -853,7 +853,8 @@ struct GenParams {
     // Matches the official SA3 default (6.0). 0 lets the model "end" the piece (silence/fade tail);
     // >0 leaves room so the kept region has no ending — the basis for continuation / loop generation.
     float duration_padding_sec = 6.0f;
-    // Starting from a latent instead of audio (time-major [T][C], zero-padded or cropped to the canvas). The
+    // Starting from a latent instead of audio (time-major [T][C], padded with encoded silence or
+    // cropped to the canvas). The
     // length and conditioning stay those of a text render. Without `regenerate` it is re-noised to
     // init_noise_level; with it, those latent frames [from, to) are inpainted and the rest is conditioning.
     std::vector<float> latent_in;
@@ -2008,8 +2009,21 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     }
 
     if (from_latent) {
+        const int have = (int)std::min((size_t)T, params.latent_in.size() / (size_t)dc.io);
         z_init.assign((size_t)N, 0.0f);
-        std::copy_n(params.latent_in.begin(), std::min(params.latent_in.size(), (size_t)N), z_init.begin());
+        std::copy_n(params.latent_in.begin(), (size_t)have * dc.io, z_init.begin());
+        if (have < T) {
+            // A zero latent is not silence. Pad with what audio2audio gets from its silent headroom.
+            if (!AE.ctx) AE = load_gguf(paths_.same.c_str(), backend_);
+            ensure_ae_loras(AE);
+            const int mult = sc.chunk ? 2 : 1;
+            const int sil_T = std::min(T, (T - have + kInitEncodeLookaheadFrames + mult - 1) / mult * mult);
+            const std::vector<float> silence((size_t)sil_T * ds * (sc.out_channels / sc.patch_size), 0.0f);
+            const std::vector<float> zsil = encode_frames(silence.data(), sil_T * ds, sil_T, encode_chunk_size, encode_overlap,
+                                                          {params.should_cancel, params.on_progress, release_all_for_frugal_cancel});
+            std::copy(zsil.end() - (ptrdiff_t)(T - have) * dc.io, zsil.end(), z_init.begin() + (ptrdiff_t)have * dc.io);
+            printf("latent_in: %d of %d frames given, the rest is silence\n", have, T);
+        }
     }
 
     if (sampler != sampling::Sampler::PingPong)
@@ -2105,7 +2119,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     // a 4 GB card OOMs. The release_all_for_frugal_cancel paths and next-gen
     // reloads handle cancellation + subsequent requests respectively.
     if (!keep_models) {
-        if (has_init && AE.ctx) { AE.free(); ae_applied_.clear(); }   // init encode done
+        if ((has_init || from_latent) && AE.ctx) { AE.free(); ae_applied_.clear(); }   // init encode done
         TE.free();
         if (CD_) CD_->free();
     }

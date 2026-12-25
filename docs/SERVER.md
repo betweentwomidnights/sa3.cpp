@@ -206,7 +206,8 @@ render. A file with the wrong shape or a NaN fails the job and writes nothing.
 ## starting from a latent (`latent_in`)
 
 `/generate` can start from a latent in the work folder. The length and conditioning are those of a text render
-(`duration`, `duration_padding_sec`, `conditioning_seconds_total`); the latent is zero-padded or cropped to it.
+(`duration`, `duration_padding_sec`, `conditioning_seconds_total`); a shorter latent is
+continued with encoded silence, as audio2audio pads its source, and a longer one is cropped.
 
 - `latent_in` alone re-noises it to `init_noise_level`.
 - `regenerate: [[from, to), ...]` inpaints those latent frames (one is 4096 samples) and conditions on the rest.
