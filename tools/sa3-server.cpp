@@ -165,6 +165,33 @@ bool work_name(yyjson_val* root, const char* key, std::filesystem::path& path, s
     if (!sa3::work_file(g_work_dir, name, path, err)) { err = std::string(key) + ": " + err; return false; }
     return true;
 }
+
+// latent_in, latent_out and audio_out of a render, with the parsed fields that depend on them.
+bool parse_work_files(yyjson_val* root, const sa3::GenParams& params, ForgeJob& forge, std::string& err) {
+    std::string in_name;
+    if (!work_name(root, "latent_out", forge.latent_path, forge.latent_name, err) ||
+        !work_name(root, "audio_out", forge.audio_path, forge.audio_name, err) ||
+        !work_name(root, "latent_in", forge.in_path, in_name, err)) return false;
+    const bool from_latent = !in_name.empty();
+    std::error_code ec;
+    if (!forge.latent_name.empty() && sa3::same_work_file(forge.latent_name, forge.audio_name))
+        err = "latent_out and audio_out must be different files";
+    else if (from_latent && (sa3::same_work_file(in_name, forge.latent_name) || sa3::same_work_file(in_name, forge.audio_name)))
+        err = "the output would overwrite latent_in";
+    else if (from_latent && !std::filesystem::is_regular_file(forge.in_path, ec))
+        err = "no such file: " + in_name;
+    else if (from_latent && !params.init_audio.empty())
+        err = "latent_in and init_path are two starting points; give one";
+    else if (!from_latent && (!params.regenerate.empty() || !params.hold_depth.empty()))
+        err = "regenerate and hold_depth need latent_in";
+    else if (!params.regenerate.empty() && !params.hold_depth.empty())
+        err = "regenerate and hold_depth cannot be combined";
+    else if (!params.decode && forge.latent_name.empty())
+        err = "decode: false needs latent_out, there would be no result";
+    else if (!params.decode && !forge.audio_name.empty())
+        err = "decode: false makes no audio, so there can be no audio_out";
+    return err.empty();
+}
 std::unordered_map<std::string, Job> jobs;
 
 struct ModelDownloadJob {
@@ -2260,30 +2287,7 @@ int main(int argc, char** argv) {
             res.status = 400; res.set_content(json_err(perr), "application/json"); return;
         }
         ForgeJob forge;
-        bool names_ok = work_name(root, "latent_out", forge.latent_path, forge.latent_name, perr) &&
-                        work_name(root, "audio_out", forge.audio_path, forge.audio_name, perr);
-        std::string in_name;
-        names_ok = names_ok && work_name(root, "latent_in", forge.in_path, in_name, perr);
-        if (names_ok) {
-            std::error_code ec;
-            if (!forge.latent_name.empty() && forge.latent_name == forge.audio_name)
-                perr = "latent_out and audio_out must be different files";
-            else if (!in_name.empty() && (in_name == forge.latent_name || in_name == forge.audio_name))
-                perr = "the output would overwrite latent_in";
-            else if (!in_name.empty() && !std::filesystem::is_regular_file(forge.in_path, ec))
-                perr = "no such file: " + in_name;
-            else if (!in_name.empty() && !params.init_audio.empty())
-                perr = "latent_in and init_path are two starting points; give one";
-            else if (in_name.empty() && (!params.regenerate.empty() || !params.hold_depth.empty()))
-                perr = "regenerate and hold_depth need latent_in";
-            else if (!params.regenerate.empty() && !params.hold_depth.empty())
-                perr = "regenerate and hold_depth cannot be combined";
-            else if (!params.decode && forge.latent_name.empty())
-                perr = "decode: false needs latent_out, there would be no result";
-            else if (!params.decode && !forge.audio_name.empty())
-                perr = "decode: false makes no audio, so there can be no audio_out";
-            names_ok = perr.empty();
-        }
+        const bool names_ok = parse_work_files(root, params, forge, perr);
         yyjson_doc_free(doc);
         if (!names_ok) { res.status = 400; res.set_content(json_err(perr), "application/json"); return; }
 
@@ -2313,6 +2317,8 @@ int main(int argc, char** argv) {
             if (g_work_dir.empty()) return fail(400, "latent files need the server to be started with --work-dir");
             if (in_name.empty() || (dec ? forge.audio_name : forge.latent_name).empty())
                 return fail(400, dec ? "latent and audio_out are required" : "audio and latent_out are required");
+            if (sa3::same_work_file(in_name, dec ? forge.audio_name : forge.latent_name))
+                return fail(400, "the output would overwrite the input");
             std::error_code ec;
             if (!std::filesystem::is_regular_file(forge.in_path, ec)) return fail(400, "no such file: " + in_name);
 
@@ -2357,6 +2363,12 @@ int main(int argc, char** argv) {
             res.status = 400; res.set_content(json_err(perr), "application/json"); return;
         }
 
+        ForgeJob forge;
+        if (!parse_work_files(root, params, forge, perr)) {
+            yyjson_doc_free(doc);
+            res.status = 400; res.set_content(json_err(perr), "application/json"); return;
+        }
+
         float bpm = 0.0f;
         if (yyjson_val* bv = yyjson_obj_get(root, "bpm")) {
             if (yyjson_is_num(bv)) bpm = (float)yyjson_get_num(bv);
@@ -2396,7 +2408,7 @@ int main(int argc, char** argv) {
         params.target_n_samp = target_samples;
         params.duration_padding_sec = 0.0f;
 
-        const std::string sid = queue_generation(std::move(params), seed_resolved, perr);
+        const std::string sid = queue_generation(std::move(params), seed_resolved, perr, std::move(forge));
         if (sid.empty()) { res.status = 409; res.set_content(json_err(perr), "application/json"); return; }
         std::string body = "{\"success\":true,\"session_id\":\"" + sid + "\",\"seed\":" + std::to_string(seed_resolved);
         body += ",\"bpm\":" + json_num(bpm);
