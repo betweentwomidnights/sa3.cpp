@@ -225,8 +225,11 @@ def main() -> int:
                 done = srv.job("/generate", {**render, "cfg_scale": 6.0, "sampler": sampler, "latent_out": f"{sampler}.npy",
                                              "audio_out": f"{sampler}.audio.npy"})
                 assert done["status"] == "completed", done
+                assert done["meta"]["sampler"] == sampler, done["meta"]
                 runs[sampler] = np.load(work / f"{sampler}.npy")
             assert not np.array_equal(runs["euler"], runs["dpmpp"]), "the sampler field does nothing"
+            done = srv.job("/generate", {**render, "decode": False, "latent_out": "nodecode.npy"})
+            assert done["status"] == "completed" and done["meta"]["sampler"] == "euler", done    # not "auto"
             assert np.array_equal(b, runs["euler"]), "auto did not pick Euler for the base model"
             status, reply = srv.call("POST", "/generate", {**render, "sampler": "heun"})
             assert status == 400, (status, reply)

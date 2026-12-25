@@ -2441,10 +2441,13 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         // Kept frames are re-noised as each reference sampler does: on the x the ODE step starts from,
         // but after ping-pong's re-noising.
         const bool pingpong = sampler == sampling::Sampler::PingPong;
+        std::vector<float> x_model;
+        if (sampler == sampling::Sampler::Dpmpp && !params.hold_depth.empty()) x_model = host_x;
         if (!pingpong) hold(tcur);
         sampling::rf_sampler_step(sampler, host_x.data(), v_use,
                                   noise_steps ? stepnoise.data() + (size_t)i*N : nullptr,
-                                  (size_t)N, tcur, tnext, dpmpp);
+                                  (size_t)N, tcur, tnext, dpmpp,
+                                  x_model.empty() ? nullptr : x_model.data());
         if (pingpong) hold(tnext);
         if (params.fixed_prefix)
             sa3::sampling::rf_impose_prefix(host_x.data(), z_init.data(), prefix_noise.data(),
@@ -2486,6 +2489,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         r.latent_sample_size = T;
         r.conditioning_seconds_total = conditioned_secs;
         r.conditioning_latent_frames = schedule_frames;
+        r.sampler = sampler;
         r.latent = std::move(host_x);
         r.latent_channels = dc.io;
         r.loudness = make_loudness_meta(params.loudness);
