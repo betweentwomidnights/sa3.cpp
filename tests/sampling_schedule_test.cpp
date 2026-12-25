@@ -227,6 +227,26 @@ int main() {
         try { sa3::require_rf_sampler(Sampler::Dpmpp2mSde); } catch (const std::invalid_argument&) { threw = true; }
         expect(threw, "SA3 must reject the SDE samplers");
 
+        // Which samplers each objective takes. Ping-pong is for ARC-distilled models only.
+        auto accepts = [](Sampler s, const char* objective) {
+            try { return sa3::sampling::resolve_sampler(s, objective) == s; }
+            catch (const std::invalid_argument&) { return false; }
+        };
+        expect(accepts(Sampler::PingPong, "rf_denoiser"), "a distilled model takes ping-pong");
+        expect(!accepts(Sampler::PingPong, "rectified_flow"), "a base model must reject ping-pong");
+        expect(!accepts(Sampler::PingPong, "v"), "a V-prediction model must reject ping-pong");
+        for (const char* objective : {"rf_denoiser", "rectified_flow"}) {
+            expect(accepts(Sampler::Euler, objective) && accepts(Sampler::Dpmpp, objective),
+                   std::string(objective) + " takes Euler and DPM++");
+            expect(!accepts(Sampler::Dpmpp2mSde, objective) && !accepts(Sampler::Dpmpp3mSde, objective),
+                   std::string(objective) + " must reject the SDE samplers");
+        }
+        expect(accepts(Sampler::Dpmpp2mSde, "v") && accepts(Sampler::Dpmpp3mSde, "v") &&
+               !accepts(Sampler::Euler, "v"), "V-prediction takes only the SDE samplers");
+        for (const char* objective : {"rf_denoiser", "rectified_flow", "v"})
+            expect(sa3::sampling::resolve_sampler(Sampler::Auto, objective) ==
+                   sa3::sampling::default_sampler(objective), "auto must resolve to the objective's default");
+
         sa3::GgufModel dit;
         dit.gguf = gguf_init_empty();
         auto model_default = [&] { return sa3::sampling::default_sampler(sa3::sa3_dit_objective(dit)); };

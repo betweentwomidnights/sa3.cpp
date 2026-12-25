@@ -217,8 +217,7 @@ inline std::vector<float> make_sa3_schedule(int steps, float sigma_max, int seq_
 }
 
 // The DiT's training objective. The distilled models carry no key and are rf_denoiser; the published
-// base models are marked only by dit.training_base and are rectified_flow. Ping-pong on a
-// rectified_flow model runs without an error and sounds wrong.
+// base models are marked only by dit.training_base and are rectified_flow.
 inline std::string sa3_dit_objective(const GgufModel& dit) {
     if (gguf_find_key(dit.gguf, "dit.objective") >= 0) return dit.string("dit.objective");
     const bool base = gguf_find_key(dit.gguf, "dit.training_base") >= 0 && dit.boolean("dit.training_base");
@@ -841,7 +840,7 @@ struct GenParams {
     // LogSNR with rate=0, i.e. byte-identical to the previously-hardcoded schedule.
     std::string dist_shift = "LogSNR";   // "LogSNR" | "Flux" | "Full" | "None"
     // Auto follows the loaded DiT: ping-pong for the distilled models, Euler for the base models
-    // (see sa3_dit_objective). Any rectified-flow sampler can be forced; the SDE ones do not apply.
+    // (see sa3_dit_objective). Euler and DPM++ work on both; ping-pong on a base model is an error.
     sampling::Sampler sampler = sampling::Sampler::Auto;
     bool legacy_schedule = false;        // opt in to the former shift-then-scale C++ schedule
     float ds_p1 = 2000.0f;  // LogSNR:anchor_length  Flux:min_length  Full:base_shift
@@ -1071,7 +1070,7 @@ private:
     std::vector<std::pair<std::string,float>> ae_applied_;  // what is baked into the live AE_
     T5GemmaConfig tc_{};
     DitConfig     dc_{};
-    sampling::Sampler default_sampler_ = sampling::Sampler::PingPong;   // what Auto means for this DiT
+    std::string   dit_objective_ = "rf_denoiser";
     SameConfig    sc_{};
 };
 
@@ -1092,7 +1091,7 @@ inline void Pipeline::load(const ModelPaths& paths, int cpu_threads, const char*
 
     DIT_ = load_gguf(paths_.dit.c_str(),  backend_);
     dc_  = DitConfig::from(DIT_);
-    default_sampler_ = sampling::default_sampler(sa3_dit_objective(DIT_));
+    dit_objective_ = sa3_dit_objective(DIT_);
     DIT_.free();
 
     AE_  = load_gguf(paths_.same.c_str(), backend_);
@@ -1122,7 +1121,7 @@ inline Pipeline& Pipeline::operator=(Pipeline&& o) noexcept {
         loaded_ = o.loaded_; nets_resident_ = o.nets_resident_;
         paths_ = std::move(o.paths_); backend_ = o.backend_;
         tok_ = std::move(o.tok_); TE_ = std::move(o.TE_); DIT_ = std::move(o.DIT_); AE_ = std::move(o.AE_);
-        CD_ = std::move(o.CD_); tc_ = o.tc_; dc_ = o.dc_; default_sampler_ = o.default_sampler_; sc_ = o.sc_;
+        CD_ = std::move(o.CD_); tc_ = o.tc_; dc_ = o.dc_; dit_objective_ = std::move(o.dit_objective_); sc_ = o.sc_;
         // adapter state: FunctionalLora is raw handles, so the source is reset rather than freed
         free_dit_passes(); dit_functional_.free();
         dit_loras_ = std::move(o.dit_loras_); dit_merged_ = o.dit_merged_;
@@ -1197,8 +1196,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         throw std::invalid_argument("conditioning_seconds_total and inpaint_padding_sec must be finite and non-negative");
     if (params.rng != "mt19937" && params.rng != "torch-cuda")
         throw std::invalid_argument("rng must be mt19937 or torch-cuda");
-    const sampling::Sampler sampler = params.sampler == sampling::Sampler::Auto
-        ? default_sampler_ : params.sampler;
+    const sampling::Sampler sampler = sampling::resolve_sampler(params.sampler, dit_objective_);
     sa3::require_rf_sampler(sampler);
     if (params.fixed_prefix && (!has_init || !inpaint || !std::isfinite(inpaint_start) || inpaint_start < 0.0f))
         throw std::invalid_argument("fixed_prefix requires init audio and a non-negative inpaint_start");

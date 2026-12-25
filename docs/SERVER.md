@@ -127,8 +127,9 @@ completed audio once and immediately remove that job from server memory. complet
   "apg_scale": 1.0,             // 1.0 = full APG (orthogonal), 0.0 = vanilla CFG, else blend
   "cfg_norm_threshold": 0.0,    // >0 clamps the guidance-delta L2 norm
 
-  // "auto" (default) is the loaded model's own: "pingpong" for the distilled models. "euler" and
-  // "dpmpp" are also accepted; any other value is a 400. meta.sampler reports the one that ran:
+  // "auto" (default) is the loaded model's own: "pingpong" for the distilled models, "euler" for a
+  // base model. "dpmpp" is also accepted, and any other value is a 400. Asking for "pingpong" on a
+  // base model fails the job. meta.sampler reports the one that ran:
   "sampler": "auto",
 
   // sampling-schedule distribution shift (optional) — mirrors the official SA3 gradio selector.

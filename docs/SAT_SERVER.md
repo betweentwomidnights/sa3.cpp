@@ -109,8 +109,8 @@ Generation is synchronous. With `return_format: "base64"` the response is
 `{success, audio_base64, metadata}`; the default, `"file"`, returns the 16-bit
 WAV. The audio is scaled to a full-scale peak, as Python's was. `steps` (1–250)
 and `cfg_scale` (0–20) default per model, to 8 and 1 for ARC and 50 and 4 for the
-rectified-flow finetunes. `sampler_type` is `pingpong` (ARC's default), `euler`
-(the finetunes' default) or `dpmpp`. A drawn seed stays below 2^32.
+rectified-flow finetunes. `sampler_type` is `pingpong` (ARC's default, and rejected
+for the finetunes), `euler` (the finetunes' default) or `dpmpp`. A drawn seed stays below 2^32.
 
 `POST /generate` takes `prompt`, `negative_prompt` and `seconds_total` (whole
 seconds, default and maximum 11). Generation uses the whole canvas, conditions

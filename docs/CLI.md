@@ -58,8 +58,8 @@ defaults and model-resolution rules are documented in [DISTRIBUTION.md](DISTRIBU
 
 `--sampler auto|pingpong|euler|dpmpp` picks how the DiT's steps are integrated. `auto`, the
 default, follows the model, as upstream does: `pingpong` for the distilled `medium`, `small-music`
-and `small-sfx`, and `euler` for the base models. Ping-pong on a base model runs without an error
-but sounds wrong. `dpmpp` is upstream's other sampler for the base models.
+and `small-sfx`, and `euler` for the base models. `dpmpp` is upstream's other sampler for the base
+models. Ping-pong only suits ARC-distilled models, so asking for it on a base model is an error.
 
 Base models also need more steps and guidance than the 8 steps and CFG 1 defaults, which suit the
 distilled ones. Upstream's interface starts them at 50 steps and CFG 7:

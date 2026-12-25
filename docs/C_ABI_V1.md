@@ -84,7 +84,8 @@ A Foundation keybed chunk of six notes is `duration_seconds = 19.25` with
 cancels mid-sampling through the ABI.
 
 SA3 variants accept `SA3_SAMPLER_EULER_V1`, `SA3_SAMPLER_DPMPP_V1` and `SA3_SAMPLER_PINGPONG_V1` in
-`sampler`. `SA3_SAMPLER_AUTO_V1` is the model's own, ping-pong for the distilled variants. The two
+`sampler`. `SA3_SAMPLER_AUTO_V1` is the model's own, ping-pong for the distilled variants. Ping-pong
+on a DiT that is not ARC-distilled fails the call. The two
 SDE values belong to SAT variants and mean AUTO here. Libraries before 0.2.10 ignore the field for
 SA3 variants.
 

@@ -48,11 +48,24 @@ inline bool is_sde_sampler(Sampler sampler) {
     return sampler == Sampler::Dpmpp2mSde || sampler == Sampler::Dpmpp3mSde;
 }
 
-// The reference defaults: ping-pong only suits distilled (rf_denoiser) models.
+// The reference defaults.
 inline Sampler default_sampler(const std::string& objective) {
     if (objective == "rf_denoiser") return Sampler::PingPong;
     if (objective == "v") return Sampler::Dpmpp3mSde;
     return Sampler::Euler;
+}
+
+// The sampler to run for a request, or an error if it cannot sample this objective. Ping-pong
+// needs an ARC-distilled (rf_denoiser) model: on any other it runs but the audio is degraded.
+inline Sampler resolve_sampler(Sampler requested, const std::string& objective) {
+    const Sampler sampler = requested == Sampler::Auto ? default_sampler(objective) : requested;
+    if (objective == "v" && !is_sde_sampler(sampler))
+        throw std::invalid_argument("V-prediction models require dpmpp-2m-sde or dpmpp-3m-sde");
+    if (objective != "v" && is_sde_sampler(sampler))
+        throw std::invalid_argument("dpmpp-2m-sde and dpmpp-3m-sde require a V-prediction model");
+    if (sampler == Sampler::PingPong && objective != "rf_denoiser")
+        throw std::invalid_argument("pingpong requires an ARC-distilled model; use euler or dpmpp for this one");
+    return sampler;
 }
 
 // stable-audio-tools sample_rf schedule:

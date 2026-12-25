@@ -300,14 +300,9 @@ GenerateResult Pipeline::generate(const GenerateParams& params) const {
         if (result.objective != "rf_denoiser" && result.objective != "rectified_flow" &&
             result.objective != "v")
             throw std::runtime_error("unsupported SAT diffusion objective");
-        result.sampler = params.sampler == Sampler::Auto
-            ? sampling::default_sampler(result.objective) : params.sampler;
+        result.sampler = sampling::resolve_sampler(params.sampler, result.objective);
         const bool v_prediction = result.objective == "v";
         const bool sde_sampler = sampling::is_sde_sampler(result.sampler);
-        if (!v_prediction && sde_sampler)
-            throw std::invalid_argument("k-diffusion SDE samplers are not supported by the RF pipeline");
-        if (v_prediction && !sde_sampler)
-            throw std::invalid_argument("V-prediction currently requires dpmpp-2m-sde or dpmpp-3m-sde");
         if (has_init && !v_prediction)
             throw std::invalid_argument("audio-to-audio currently requires a V-prediction model");
         if (has_init && init_latent.size() != (size_t)dc.io_channels * params.frames)
