@@ -831,6 +831,12 @@ inline FunctionalLora build_functional_lora(GgufModel& base, std::vector<LoraAda
         return f == 1.0f ? v : ggml_scale(c, v, f);
     };
 
+    // An adapter's factors may be F16, but they are the second operand of the products below, and
+    // the CPU backend takes only F32 there next to a quantized or F32 first operand.
+    auto as_f32 = [](ggml_context* c, ggml_tensor* t) {
+        return t->type == GGML_TYPE_F32 ? t : ggml_cast(c, t, GGML_TYPE_F32);
+    };
+
     for (size_t p0 = 0; p0 < plans.size(); p0 += chunk) {
         const size_t p1 = std::min(plans.size(), p0 + chunk);
         const size_t nn = per_target*(p1 - p0) + 64;
@@ -855,13 +861,13 @@ inline FunctionalLora build_functional_lora(GgufModel& base, std::vector<LoraAda
                 Entry& e = pl.chain[k];
                 GgufModel& g = adapters[e.ai].gguf;
                 if (e.xs) {
-                    ggml_tensor* MV = ggml_mul_mat(c, g.get(pl.stem+".M_xs"), g.get(pl.stem+".V")); // [rank,in]
+                    ggml_tensor* MV = ggml_mul_mat(c, g.get(pl.stem+".M_xs"), as_f32(c, g.get(pl.stem+".V"))); // [rank,in]
                     A[k] = ggml_cont(c, ggml_transpose(c, MV));                                     // [in,rank]
-                    B[k] = g.get(pl.stem+".U");                                                     // [rank,out]
+                    B[k] = as_f32(c, g.get(pl.stem+".U"));                                          // [rank,out]
                     ggml_build_forward_expand(gf, ggml_cpy(c, A[k], e.Aeff));
                 } else {
-                    A[k] = g.get(pl.stem+".lora_A");
-                    B[k] = g.get(pl.stem+".lora_B");
+                    A[k] = as_f32(c, g.get(pl.stem+".lora_A"));
+                    B[k] = as_f32(c, g.get(pl.stem+".lora_B"));
                 }
             }
 
@@ -917,9 +923,8 @@ inline FunctionalLora build_functional_lora(GgufModel& base, std::vector<LoraAda
             for (size_t k = 0; k < M; k++) {
                 Entry& e = pl.chain[k];
                 if (!e.Bp) continue;                     // coefficient 1 -> dit_lin reads B directly
-                ggml_tensor* Bf = B[k]->type == GGML_TYPE_F32 ? B[k] : ggml_cast(c, B[k], GGML_TYPE_F32);
                 ggml_build_forward_expand(gf, ggml_cpy(c,
-                    ggml_mul(c, Bf, ggml_reshape_2d(c, g[k], 1, out)), e.Bp));  // broadcast over rank
+                    ggml_mul(c, B[k], ggml_reshape_2d(c, g[k], 1, out)), e.Bp));  // broadcast over rank
             }
         }
 
