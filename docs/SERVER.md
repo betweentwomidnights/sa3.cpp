@@ -183,6 +183,68 @@ lora `name` resolves to `<adapters-dir>/lora-<name>-*.gguf`; a full `"path"` als
 `keep_models: true` to keep the model resident between requests (lower latency, more VRAM); the server
 accounts for changes in adapter paths, strengths, and filters when reusing the DiT.
 
+## latents and float audio (`--work-dir`)
+
+Start the server with `--work-dir DIR` to move latents and float audio through files, for a host that
+edits latents itself. Requests name files **inside** that folder (`[A-Za-z0-9._-]`, not starting with
+`.`), never paths: the server listens on localhost, where any open web page can send it a POST.
+Without `--work-dir` these fields and routes answer 400.
+
+- Latent: `.npy`, shape `(256, frames)`, float32 (float16 accepted on input), the layout
+  `stable_audio_3` uses. It is the sampled latent, before latent loudness processing.
+- Audio: `.npy`, shape `(channels, samples)`, float32 at 44.1 kHz.
+
+| method | path | body / result |
+|---|---|---|
+| `POST` | `/generate` | as above, plus optional `latent_out`, `audio_out`. With `audio_out` the completed poll carries `audio_file` and no `audio_data` |
+| `POST` | `/decode` | `{latent, audio_out, decode_chunk_size=128, decode_overlap=32, keep_models=false}` |
+| `POST` | `/encode` | `{audio, latent_out, sample_rate=44100, encode_chunk_size=128, encode_overlap=32, keep_models=false}` |
+
+`/decode` and `/encode` use only the autoencoder, apply no loudness processing, and are polled like a
+render. A file with the wrong shape or a NaN fails the job and writes nothing.
+
+## starting from a latent (`latent_in`)
+
+`/generate` can start from a latent in the work folder. The length and conditioning are those of a text render
+(`duration`, `duration_padding_sec`, `conditioning_seconds_total`); the latent is zero-padded or cropped to it.
+
+- `latent_in` alone re-noises it to `init_noise_level`.
+- `regenerate: [[from, to), ...]` inpaints those latent frames (one is 4096 samples) and conditions on the rest.
+- `hold_depth: [...]`, one value from 0 to 1 per canvas frame, releases frames one by one while re-noising: a frame
+  follows its source until the noise level has fallen to its depth. `latent_sample_size` in the poll reply is the
+  number of canvas frames.
+- `sigmas: [...]`, `steps` + 1 values that never rise and end at 0, replaces the noise schedule. It must start at 1,
+  or at `init_noise_level` when re-noising. It works for plain renders too.
+- `decode: false` stops at the latent; `latent_out` is then required.
+
+Fields that contradict each other are refused.
+
+## LatCH guidance (`latch`)
+
+`latch: [{path, values, raw_units=false, weight=1, start_pct=0, end_pct=1, loss?}]` steers a render with
+head GGUFs (`tools/convert_latch.py`). `values` is an array: one number, or a curve, in [-1, 1] of the head's range, or
+in the head's own units with `raw_units`. `latch_rho` and `latch_mu` default to the first head's
+`latch.default_gain`; `latch_gamma` (0.3), `latch_n_iter` (4) and `latch_softclip` (0) match the CLI.
+Unknown fields, and fields of the wrong type, are refused. A head with several channels takes one value, or one curve per channel, one
+after another. `latch_frames` (optional) is the latent length the curves were made for; a render of any other
+length then fails instead of stretching them.
+
+## padding mask (`padding_mask`)
+
+`padding_mask: true` leaves the padded frames at the end of the canvas out of attention and guidance, as
+stable_audio_3's `generate()` does; the default is false. Its LatCH-guided path has no such mask, so send false
+with `latch` to match it.
+
+## counting tokens (`POST /tokenize`)
+
+`{text}` gives `{tokens, max_tokens}`: the text encoder reads only the first `max_tokens`.
+
+## choosing the DiT and the sampler
+
+`--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how
+`medium-base` is served. The `sampler` request field takes `auto` (default), `euler` or `pingpong`;
+`auto` picks Euler for a rectified-flow model, including a training-base file.
+
 ## Per-adapter layer filters
 
 Set `layer_filter` on any DiT entry in `loras` or `lora_lanes[].loras`. It excludes that adapter

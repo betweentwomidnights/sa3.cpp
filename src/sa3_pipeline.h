@@ -29,7 +29,11 @@
 #include "ggml-cpp.h"
 #include "tokenizer.h"
 #include "t5gemma.h"
+#include "control_adapter.h"
+#include "control_signal.h"
 #include "dit.h"
+#include "latch.h"
+#include "latch_guidance.h"
 #include "same_ae.h"
 #include "lora.h"
 #include "rng.h"
@@ -159,6 +163,16 @@ inline int text2music_canvas_frames(float seconds_total, float padding_sec, int 
     return (int)((frames + 1) / 2 * 2);
 }
 
+// How many latent frames stable_audio_3's padding mask keeps (inference/sampling.py): the
+// conditioned length plus the headroom, each turned into frames on its own, capped at the canvas.
+// The canvas is rounded up as one length and to an even count, so 0 to 2 frames end up masked.
+inline int padding_valid_frames(float seconds_total, float headroom_sec, int samples_per_frame, int T) {
+    const int64_t samples = (int64_t)((double)seconds_total * 44100.0);
+    const int64_t frames = (samples + samples_per_frame - 1) / samples_per_frame
+                         + (int64_t)((double)headroom_sec * 44100.0 / samples_per_frame);
+    return (int)std::max<int64_t>(1, std::min<int64_t>(frames, T));
+}
+
 struct TransformDuration {
     int canvas_samples = 0;
     int schedule_frames = 0;
@@ -236,17 +250,21 @@ inline void require_rf_sampler(sampling::Sampler sampler) {
 // [io, T] flattened as idx = t*io + c (channel fastest). Callers skip this when cfg_scale == 1.0.
 //   apg_scale: 1.0 = full APG (orthogonal only), 0.0 = vanilla CFG (full diff), else blend.
 //   cfg_norm_threshold: >0 clamps the guidance-delta L2 norm. scale_phi: CFG-rescale toward cond std.
+//   n_valid: frames that are not padding (0 = all). Norms and projections see only those, and the
+//   orthogonal part is zero past them (dit.py apg_project with a padding_mask).
 inline void cfg_combine(std::vector<float>& v_out,
                         const std::vector<float>& v_cond, const std::vector<float>& v_uncond,
                         const std::vector<float>& x, int N, int io, int T, float sigma,
-                        float cfg_scale, float apg_scale, float scale_phi, float cfg_norm_threshold) {
+                        float cfg_scale, float apg_scale, float scale_phi, float cfg_norm_threshold,
+                        int n_valid = 0) {
+    const int NV = n_valid > 0 ? std::min(N, n_valid * io) : N;
     std::vector<float> cond_den(N), diff(N);
     for (int j = 0; j < N; j++) {
         cond_den[j] = x[j] - v_cond[j] * sigma;
         diff[j]     = (v_uncond[j] - v_cond[j]) * sigma;      // == cond_denoised - uncond_denoised
     }
     if (cfg_norm_threshold > 0.0f) {                          // clamp ||diff|| to the threshold
-        double s = 0; for (int j = 0; j < N; j++) s += (double)diff[j]*diff[j];
+        double s = 0; for (int j = 0; j < NV; j++) s += (double)diff[j]*diff[j];
         float dn = (float)std::sqrt(s);
         if (dn > cfg_norm_threshold) { float sf = cfg_norm_threshold / dn; for (int j = 0; j < N; j++) diff[j] *= sf; }
     }
@@ -254,11 +272,11 @@ inline void cfg_combine(std::vector<float>& v_out,
     if (apg_scale == 0.0f) {
         cfg_diff = diff;                                      // vanilla CFG
     } else {                                                 // APG: project diff off the cond_denoised direction
-        double cn2 = 0; for (int j = 0; j < N; j++) cn2 += (double)cond_den[j]*cond_den[j];
-        double dot = 0; for (int j = 0; j < N; j++) dot += (double)diff[j]*cond_den[j];
+        double cn2 = 0; for (int j = 0; j < NV; j++) cn2 += (double)cond_den[j]*cond_den[j];
+        double dot = 0; for (int j = 0; j < NV; j++) dot += (double)diff[j]*cond_den[j];
         float proj = cn2 > 1e-16 ? (float)(dot / cn2) : 0.0f; // <diff,cond_hat>/||cond_den|| coefficient
         for (int j = 0; j < N; j++) {
-            float orth = diff[j] - proj * cond_den[j];
+            float orth = j < NV ? diff[j] - proj * cond_den[j] : 0.0f;
             cfg_diff[j] = (apg_scale == 1.0f) ? orth : apg_scale*orth + (1.0f - apg_scale)*diff[j];
         }
     }
@@ -843,6 +861,25 @@ struct GenParams {
     // (see sa3_dit_objective). Euler and DPM++ work on both; ping-pong on a base model is an error.
     sampling::Sampler sampler = sampling::Sampler::Auto;
     bool legacy_schedule = false;        // opt in to the former shift-then-scale C++ schedule
+    // Optional rate-agnostic [-1, 1] control adapters (scalar or timeseries; see control_adapter.h).
+    std::vector<sa3::control::ControlInput> controls;
+    // Optional LatCH steering guides (Training-Free Guidance; [-1, 1] curve contract).
+    struct LatchGuideSpec {
+        std::string path;
+        std::vector<float> values;   // normalized [-1, 1] (N=1 constant or arbitrary curve)
+        float weight = 1.0f;
+        float start_pct = 0.0f;
+        float end_pct = 1.0f;
+        std::string loss_override;   // empty -> use GGUF latch.loss_type
+        bool raw_units = false;
+    };
+    std::vector<LatchGuideSpec> latch_guides;
+    int   latch_frames = 0;          // the latent length the curves were made for; > 0: refuse any other
+    float latch_rho = -1.0f;         // <0 = auto from first head's latch.default_gain (e.g. 512 for medium)
+    float latch_mu  = -1.0f;         // <0 = auto from first head's latch.default_gain (0 = disabled)
+    float latch_gamma = 0.3f;        // noise aug std at t=0
+    int   latch_n_iter = 4;          // mean guidance iterations per step
+    float latch_softclip = 0.0f;     // max relative step size (0 = off)
     float ds_p1 = 2000.0f;  // LogSNR:anchor_length  Flux:min_length  Full:base_shift
     float ds_p2 = -6.2f;    // LogSNR:anchor_logsnr  Flux:max_length  Full:max_shift
     float ds_p3 = 0.0f;     // LogSNR:rate           Flux:alpha_min   Full:min_length
@@ -853,6 +890,22 @@ struct GenParams {
     // Matches the official SA3 default (6.0). 0 lets the model "end" the piece (silence/fade tail);
     // >0 leaves room so the kept region has no ending — the basis for continuation / loop generation.
     float duration_padding_sec = 6.0f;
+    // Leave the padded frames at the end of the canvas out of self-attention and of the guidance
+    // projection, as stable_audio_3's generate() does. Its LatCH-guided path has no such mask, so
+    // keep this off to match a guided render.
+    bool padding_mask = false;
+
+    // Starting from a latent instead of audio (time-major [T][C], zero-padded or cropped to the canvas). The
+    // length and conditioning stay those of a text render. Without `regenerate` it is re-noised to
+    // init_noise_level; with it, those latent frames [from, to) are inpainted and the rest is conditioning.
+    std::vector<float> latent_in;
+    std::vector<std::pair<int, int>> regenerate;
+    // Per-frame release for a re-noised latent: a frame follows its source, noised to the current sigma, until
+    // sigma has fallen to its depth. One value per canvas frame.
+    std::vector<float> hold_depth;
+    // The noise schedule itself, steps + 1 values from the starting level down to 0. Empty: the model's own.
+    std::vector<float> sigmas;
+    bool decode = true;             // false: stop at the latent, GenResult::samples stays empty
     int target_n_samp = 0;          // optional exact final sample count; 0 = frames*4096
     // Optional conditioning/schedule length independent of the final crop.
     // Zero keeps the historical length resolution. Hosts that generate a
@@ -977,6 +1030,19 @@ struct GenResult {
     float conditioning_seconds_total = 0.0f;
     int conditioning_latent_frames = 0;
     sampling::Sampler sampler = sampling::Sampler::Auto;   // the one that ran, never Auto
+    // The sampled latent before latent loudness, time-major [latent_sample_size][latent_channels]:
+    // what stable_audio_3 hands to latents_sink.
+    std::vector<float> latent;
+    int latent_channels = 0;
+};
+
+// Options for the autoencoder used on its own (Pipeline::decode / encode). Tiling applies to SAME-L only.
+struct CodecOpts {
+    int chunk_size = 128;               // latent frames per tile; 0 = monolithic
+    int overlap = 32;
+    bool keep_models = false;
+    std::function<bool()> should_cancel;
+    std::function<void(const Progress&)> on_progress;
 };
 
 // Holds the loaded models for the life of the process. Move-only (owns the backend + buffers).
@@ -999,6 +1065,13 @@ public:
     // so keep_models can vary per call. Applies params.loras over the base DiT for this call and resets
     // after, so consecutive calls may use different adapters. Serialize calls per Pipeline.
     GenResult generate(const GenParams& params);
+
+    // The autoencoder alone: no text encoder, DiT, adapters or loudness processing.
+    // decode: time-major [T][latent_channels()] -> planar audio [ch][n] at 44100 Hz.
+    std::vector<float> decode(const std::vector<float>& latent, int T, const CodecOpts& opts, int& ch, int& n);
+    // encode: planar audio [ch][n] (mono or stereo, any rate) -> time-major [T][latent_channels()].
+    std::vector<float> encode(const std::vector<float>& planar, int ch, int n, int sample_rate, const CodecOpts& opts, int& T);
+    int latent_channels() const { return sc_.latent; }
 
     // Cheap accessors a server/health-check wants.
     const SameConfig& same_config() const { return sc_; }
@@ -1031,6 +1104,15 @@ private:
             printf("  [%zu] %s  target=%s  strength=%.2f\n", i, ae_loras_[i].first.c_str(),
                    adapters[i].target.c_str(), ae_loras_[i].second);
     }
+
+    struct CodecHooks {
+        const std::function<bool()>& should_cancel;
+        const std::function<void(const Progress&)>& on_progress;
+        const std::function<void()>& release;       // frees what a failed or cancelled request must free
+    };
+    int same_flash_mode() const;
+    std::vector<float> encode_frames(const float* planar, int stride, int enc_T, int chunk, int overlap, const CodecHooks& hooks);
+    std::vector<float> decode_frames(const float* z, int T, int chunk, int overlap, const CodecHooks& hooks, int& n_ch, int& n_samp);
 
     bool loaded_ = false;
     bool nets_resident_ = false;       // are the heavy nets currently loaded? (false after a frugal gen)
@@ -1135,6 +1217,368 @@ inline Pipeline& Pipeline::operator=(Pipeline&& o) noexcept {
     return *this;
 }
 
+inline int Pipeline::same_flash_mode() const {
+    int same_l_flash_mode = sc_.chunk ? 0 : nn::same_flash_attn_mode();
+    if (same_l_flash_mode == 2) {
+        const char* bn = ggml_backend_name(backend_);
+        if (bn && (strstr(bn, "CUDA") || strstr(bn, "ROCm") || strstr(bn, "HIP"))) {
+            fprintf(stderr, "[sa3] SA3_SAME_FLASH_ATTN=local is unsupported on %s; falling back to full\n", bn);
+            same_l_flash_mode = 1;
+        }
+    }
+    return same_l_flash_mode;
+}
+
+// Encodes `enc_T` latent frames from planar audio whose channels are `stride` samples apart; returns [enc_T][C].
+// The autoencoder must be loaded. hooks.release() runs before a failure or cancellation is thrown.
+inline std::vector<float> Pipeline::encode_frames(const float* planar, int stride, int enc_T, int encode_chunk_size,
+                                                  int encode_overlap, const CodecHooks& hooks) {
+    GgufModel& AE = AE_;
+    const SameConfig& sc = sc_;
+    const int ds = sc.patch_size * sc.output_seg;
+    const int same_l_flash_mode = same_flash_mode();
+    std::string backend_error;
+    auto compute_checked = [&](ggml_backend_t backend, ggml_cgraph* graph, const char* what) {
+        return graph_compute_checked(backend, graph, what, backend_error);
+    };
+    auto throw_backend_failure = [&]() {
+        hooks.release();
+        throw std::runtime_error(backend_error);
+    };
+    auto throw_cancelled_after_frugal_cleanup = [&]() {
+        hooks.release();
+        throw std::runtime_error("generation cancelled");
+    };
+    std::vector<float> z((size_t)sc.latent * enc_T);
+    struct EncodeGraph {
+        ggml_context* ctx = nullptr;
+        ggml_cgraph* graph = nullptr;
+        ggml_gallocr_t alloc = nullptr;
+        ggml_tensor* audio = nullptr;
+        ggml_tensor* pos = nullptr;
+        ggml_tensor* mask = nullptr;
+        ggml_tensor* pos2 = nullptr;
+        ggml_tensor* mask2 = nullptr;
+        ggml_tensor* z = nullptr;
+        int T = 0, n_samp = 0, n_ch = 0, Nenc = 0, N2 = 0;
+    };
+    auto build_encode_graph = [&](int run_T) {
+        EncodeGraph eg;
+        eg.T = run_T;
+        eg.n_samp = run_T * ds;
+        eg.n_ch = sc.out_channels / sc.patch_size;
+        eg.Nenc = run_T * sc.sub_chunk;
+        eg.N2 = sc.chunk ? eg.Nenc + 2*sc.shift : 0;
+        ggml_init_params encp = { (size_t)512*1024*1024, nullptr, true };
+        eg.ctx = ggml_init(encp);
+        eg.audio = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.n_samp, eg.n_ch);
+        eg.pos = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.Nenc);
+        eg.mask = sc.chunk ? ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.Nenc, eg.Nenc)
+                : same_l_flash_mode == 1 ? ggml_new_tensor_4d(eg.ctx, GGML_TYPE_F16, eg.Nenc, eg.Nenc, 1, 1)
+                : same_l_flash_mode == 2 ? ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk)
+                                         : ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk);
+        ggml_set_input(eg.audio); ggml_set_input(eg.pos); ggml_set_input(eg.mask);
+        if (sc.chunk) {
+            eg.pos2 = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.N2);
+            eg.mask2 = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.N2, eg.N2);
+            ggml_set_input(eg.pos2); ggml_set_input(eg.mask2);
+        }
+        eg.z = ggml_cont(eg.ctx, sa3::same_encode(eg.ctx, AE, eg.audio, sc, run_T, eg.pos, eg.mask, eg.pos2, eg.mask2).z);
+        ggml_set_output(eg.z);
+        eg.graph = ggml_new_graph_custom(eg.ctx, 32768, false);
+        ggml_build_forward_expand(eg.graph, eg.z);
+        eg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
+        ggml_gallocr_alloc_graph(eg.alloc, eg.graph);
+        return eg;
+    };
+    auto free_encode_graph = [&](EncodeGraph& eg) {
+        if (eg.alloc) ggml_gallocr_free(eg.alloc);
+        if (eg.ctx) ggml_free(eg.ctx);
+        eg = EncodeGraph{};
+    };
+    auto run_encode_graph = [&](EncodeGraph& eg, const float* audio_src, std::vector<float>& out) {
+        ggml_backend_tensor_set(eg.audio, audio_src, 0, (size_t)eg.n_samp*eg.n_ch*sizeof(float));
+        set_positions(eg.pos, eg.Nenc);
+        set_swa_bias(eg.mask, sc, eg.Nenc);
+        if (sc.chunk) set_positions(eg.pos2, eg.N2);
+        if (!compute_checked(AE.backend, eg.graph, "SAME encode")) return false;
+        out.resize((size_t)sc.latent * eg.T);
+        ggml_backend_tensor_get(eg.z, out.data(), 0, out.size()*sizeof(float));
+        return true;
+    };
+
+    const bool chunk_path = encode_chunk_size > 0 && !sc.chunk;
+    const bool can_chunk_encode = chunk_path && enc_T >= encode_chunk_size;
+    if (encode_chunk_size > 0 && sc.chunk)
+        fprintf(stderr, "warning: outer chunked encode is only enabled for SAME-L; using monolithic SAME-S encode\n");
+
+    if (hooks.on_progress) hooks.on_progress({"encoding", 0, 1, 0.02f});
+    if (!can_chunk_encode) {
+        throw_if_cancelled(hooks.should_cancel);
+        EncodeGraph eg = build_encode_graph(enc_T);
+        // The canvas is planar with a stride of T frames; a shorter encode needs its own.
+        std::vector<float> compact;
+        const float* enc_src = planar;
+        if (stride != eg.n_samp) {
+            compact.resize((size_t)eg.n_samp * eg.n_ch);
+            for (int c = 0; c < eg.n_ch; c++)
+                memcpy(&compact[(size_t)c*eg.n_samp], planar + (size_t)c*stride,
+                       (size_t)eg.n_samp*sizeof(float));
+            enc_src = compact.data();
+        }
+        std::vector<float> zenc;
+        const bool encoded = run_encode_graph(eg, enc_src, zenc);
+        free_encode_graph(eg);
+        if (!encoded) throw_backend_failure();
+        std::copy(zenc.begin(), zenc.end(), z.begin());
+        throw_if_cancelled(hooks.should_cancel);
+        if (hooks.on_progress) hooks.on_progress({"encoding", 1, 1, 0.1f});
+    } else {
+        // Mirrors stable_audio_3.models.autoencoders encode_audio/decode_audio chunk stitching:
+        // final chunk is anchored to the end; inner chunk edges drop half the overlap.
+        const std::vector<ChunkTile> tiles = plan_chunks(enc_T, encode_chunk_size, encode_overlap);
+        fprintf(stderr, "[sa3] chunked SAME-L encode: %zu chunks, size=%d overlap=%d\n",
+                tiles.size(), encode_chunk_size, encode_overlap);
+
+        EncodeGraph eg = build_encode_graph(encode_chunk_size);
+        std::vector<float> audio_chunk((size_t)eg.n_samp * eg.n_ch);
+        std::vector<float> zchunk;
+        bool cancelled = false;
+        for (size_t i = 0; i < tiles.size(); i++) {
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+            const ChunkTile& tl = tiles[i];   // encode is native latent-frame: no stride scaling
+            const int sample_st = tl.src * ds;
+            for (int c = 0; c < eg.n_ch; c++)
+                memcpy(&audio_chunk[(size_t)c*eg.n_samp],
+                       planar + (size_t)c*stride + sample_st,
+                       (size_t)eg.n_samp*sizeof(float));
+            if (!run_encode_graph(eg, audio_chunk.data(), zchunk)) break;
+
+            const int target_start = tl.out + tl.left;
+            const int copy_count = tl.right - tl.left;
+            for (int t = 0; t < copy_count; t++)
+                memcpy(&z[(size_t)(target_start + t)*sc.latent],
+                       &zchunk[(size_t)(tl.left + t)*sc.latent],
+                       (size_t)sc.latent*sizeof(float));
+            if (hooks.on_progress)
+                hooks.on_progress({"encoding", (int)(i+1), (int)tiles.size(),
+                                    0.02f + 0.08f * (float)(i+1) / (float)tiles.size()});
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+        }
+        free_encode_graph(eg);
+        if (!backend_error.empty())
+            throw_backend_failure();
+        if (cancelled)
+            throw_cancelled_after_frugal_cleanup();
+    }
+    return z;
+}
+
+// Decodes a time-major [T][C] latent to planar audio. The autoencoder must be loaded.
+inline std::vector<float> Pipeline::decode_frames(const float* z, int T, int decode_chunk_size, int decode_overlap,
+                                                  const CodecHooks& hooks, int& n_ch, int& n_samp) {
+    GgufModel& AE = AE_;
+    const SameConfig& sc = sc_;
+    const int ds = sc.patch_size * sc.output_seg;
+    const int same_l_flash_mode = same_flash_mode();
+    std::string backend_error;
+    auto compute_checked = [&](ggml_backend_t backend, ggml_cgraph* graph, const char* what) {
+        return graph_compute_checked(backend, graph, what, backend_error);
+    };
+    auto throw_backend_failure = [&]() {
+        hooks.release();
+        throw std::runtime_error(backend_error);
+    };
+    auto throw_cancelled_after_frugal_cleanup = [&]() {
+        hooks.release();
+        throw std::runtime_error("generation cancelled");
+    };
+    const bool prof = profile_enabled();
+    const double t_dec_total = wall_time_s();
+    double dec_build = 0.0, dec_alloc = 0.0, dec_upload = 0.0, dec_compute = 0.0, dec_download = 0.0;
+
+    struct DecodeGraph {
+        int T = 0, Ndec = 0, N2 = 0, n_samp = 0, n_ch = 0;
+        ggml_context* ctx = nullptr;
+        ggml_tensor* z = nullptr;
+        ggml_tensor* pos = nullptr;
+        ggml_tensor* mask = nullptr;
+        ggml_tensor* pos2 = nullptr;
+        ggml_tensor* mask2 = nullptr;
+        ggml_tensor* audio = nullptr;
+        ggml_cgraph* graph = nullptr;
+        ggml_gallocr_t alloc = nullptr;
+    };
+    auto build_decode_graph = [&](int run_T) {
+        DecodeGraph dg;
+        dg.T = run_T;
+        dg.Ndec = run_T * sc.sub_chunk;
+        dg.N2 = sc.chunk ? dg.Ndec + 2*sc.shift : 0;
+        double ts = wall_time_s();
+        ggml_init_params eip = { (size_t)512*1024*1024, nullptr, true };
+        dg.ctx = ggml_init(eip);
+        dg.z = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, sc.latent, run_T);
+        dg.pos = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.Ndec);
+        dg.mask = sc.chunk ? ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.Ndec, dg.Ndec)
+                : same_l_flash_mode == 1 ? ggml_new_tensor_4d(dg.ctx, GGML_TYPE_F16, dg.Ndec, dg.Ndec, 1, 1)
+                : same_l_flash_mode == 2 ? ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk)
+                                         : ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk);
+        ggml_set_input(dg.z); ggml_set_input(dg.pos); ggml_set_input(dg.mask);
+        if (sc.chunk) {
+            dg.pos2  = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.N2);
+            dg.mask2 = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.N2, dg.N2);
+            ggml_set_input(dg.pos2); ggml_set_input(dg.mask2);
+        }
+        dg.audio = ggml_cont(dg.ctx, sa3::same_decode(dg.ctx, AE, dg.z, sc, run_T, dg.pos, dg.mask, dg.pos2, dg.mask2).audio);
+        ggml_set_output(dg.audio);
+        dg.graph = ggml_new_graph_custom(dg.ctx, 32768, false);
+        ggml_build_forward_expand(dg.graph, dg.audio);
+        dec_build += wall_time_s() - ts;
+        ts = wall_time_s();
+        dg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
+        ggml_gallocr_alloc_graph(dg.alloc, dg.graph);
+        dec_alloc += wall_time_s() - ts;
+        dg.n_samp = (int)dg.audio->ne[0];
+        dg.n_ch = (int)dg.audio->ne[1];
+        return dg;
+    };
+    auto free_decode_graph = [&](DecodeGraph& dg) {
+        ggml_gallocr_free(dg.alloc);
+        ggml_free(dg.ctx);
+        dg = DecodeGraph{};
+    };
+    auto run_decode_graph = [&](DecodeGraph& dg, const float* z_src, std::vector<float>& out) {
+        double ts = wall_time_s();
+        ggml_backend_tensor_set(dg.z, z_src, 0, (size_t)sc.latent*dg.T*sizeof(float));
+        set_positions(dg.pos, dg.Ndec);
+        set_swa_bias(dg.mask, sc, dg.Ndec);
+        if (sc.chunk) set_positions(dg.pos2, dg.N2);
+        dec_upload += wall_time_s() - ts;
+        ts = wall_time_s();
+        if (!compute_checked(AE.backend, dg.graph, "SAME decode")) return false;
+        dec_compute += wall_time_s() - ts;
+        ts = wall_time_s();
+        out.resize((size_t)dg.n_samp*dg.n_ch);
+        ggml_backend_tensor_get(dg.audio, out.data(), 0, out.size()*sizeof(float));
+        dec_download += wall_time_s() - ts;
+        return true;
+    };
+
+    const bool can_chunk_decode = decode_chunk_size > 0 && !sc.chunk && T >= decode_chunk_size;
+    if (decode_chunk_size > 0 && sc.chunk)
+        fprintf(stderr, "warning: outer --chunked-decode is only enabled for SAME-L; using monolithic SAME-S decode\n");
+
+    n_ch = sc.out_channels / sc.patch_size;
+    n_samp = T * sc.patch_size * sc.output_seg;
+    std::vector<float> ab((size_t)n_samp*n_ch, 0.0f);
+    if (hooks.on_progress) hooks.on_progress({"decoding", 0, 1, 0.9f});   // decode spans 0.9..1.0
+    if (!can_chunk_decode) {
+        throw_if_cancelled(hooks.should_cancel);
+        DecodeGraph dg = build_decode_graph(T);
+        const bool decoded = run_decode_graph(dg, z, ab);
+        free_decode_graph(dg);
+        if (!decoded) throw_backend_failure();
+        if (hooks.on_progress) hooks.on_progress({"decoding", 1, 1, 0.95f});  // match chunked path
+        if (hooks.should_cancel && hooks.should_cancel())
+            throw_cancelled_after_frugal_cleanup();
+    } else {
+        const std::vector<ChunkTile> tiles = plan_chunks(T, decode_chunk_size, decode_overlap);
+        fprintf(stderr, "[sa3] chunked SAME-L decode: %zu chunks, size=%d overlap=%d\n",
+                tiles.size(), decode_chunk_size, decode_overlap);
+        DecodeGraph dg = build_decode_graph(decode_chunk_size);
+        std::vector<float> zchunk((size_t)sc.latent * decode_chunk_size);
+        std::vector<float> chunk_audio;
+        const int chunk_samples = decode_chunk_size * ds;
+        bool cancelled = false;
+        for (size_t i = 0; i < tiles.size(); i++) {
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+            const ChunkTile& tl = tiles[i];   // decode stitches in samples: scale the plan by ds
+            for (int t = 0; t < decode_chunk_size; t++)
+                memcpy(&zchunk[(size_t)t*sc.latent], z + (size_t)(tl.src + t)*sc.latent, sc.latent*sizeof(float));
+            if (!run_decode_graph(dg, zchunk.data(), chunk_audio)) break;
+            if (hooks.on_progress)
+                hooks.on_progress({"decoding", (int)(i+1), (int)tiles.size(),
+                                    0.9f + 0.1f * (float)(i+1) / (float)tiles.size()});
+            const int target_start = (tl.out + tl.left) * ds;
+            const int copy_count = (tl.right - tl.left) * ds;
+            for (int c = 0; c < n_ch; c++)
+                memcpy(&ab[(size_t)c*n_samp + target_start],
+                       &chunk_audio[(size_t)c*chunk_samples + tl.left * ds],
+                       (size_t)copy_count*sizeof(float));
+            if (hooks.should_cancel && hooks.should_cancel()) { cancelled = true; break; }
+        }
+        free_decode_graph(dg);
+        if (!backend_error.empty())
+            throw_backend_failure();
+        if (cancelled)
+            throw_cancelled_after_frugal_cleanup();
+    }
+    profile_log(prof, "dec_build", dec_build);
+    profile_log(prof, "dec_alloc", dec_alloc);
+    profile_log(prof, "dec_upload", dec_upload);
+    profile_log(prof, "dec_compute", dec_compute);
+    profile_log(prof, "dec_download", dec_download);
+    profile_log(prof, "dec_total", wall_time_s() - t_dec_total);
+    return ab;
+}
+
+inline std::vector<float> Pipeline::decode(const std::vector<float>& latent, int T, const CodecOpts& opts, int& ch, int& n) {
+    if (!loaded_) throw std::runtime_error("decode: models are not loaded");
+    if (T <= 0 || latent.size() != (size_t)T * sc_.latent) throw std::invalid_argument("decode: latent size does not match its frame count");
+    if (opts.chunk_size < 0 || opts.overlap < 0 || (opts.chunk_size > 0 && opts.overlap >= opts.chunk_size))
+        throw std::invalid_argument("invalid decode_chunk_size/decode_overlap");
+    throw_if_cancelled(opts.should_cancel);
+    ae_loras_.clear();
+    if (!AE_.ctx) AE_ = load_gguf(paths_.same.c_str(), backend_);
+    ensure_ae_loras(AE_);
+    const std::function<void()> release = [this, &opts]() {
+        if (!opts.keep_models) { AE_.free(); ae_applied_.clear(); }
+    };
+    std::vector<float> audio = decode_frames(latent.data(), T, opts.chunk_size, opts.overlap,
+                                             {opts.should_cancel, opts.on_progress, release}, ch, n);
+    release();
+    return audio;
+}
+
+inline std::vector<float> Pipeline::encode(const std::vector<float>& planar, int ch, int n, int sample_rate,
+                                           const CodecOpts& opts, int& T) {
+    if (!loaded_) throw std::runtime_error("encode: models are not loaded");
+    if (n <= 0 || (ch != 1 && ch != 2) || planar.size() != (size_t)ch * n || sample_rate <= 0)
+        throw std::invalid_argument("encode: audio must be mono or stereo and not empty");
+    if (opts.chunk_size < 0 || opts.overlap < 0 || (opts.chunk_size > 0 && opts.overlap >= opts.chunk_size))
+        throw std::invalid_argument("invalid encode_chunk_size/encode_overlap");
+    throw_if_cancelled(opts.should_cancel);
+
+    std::vector<float> resampled;
+    const std::vector<float>* src = &planar;
+    if (sample_rate != 44100) {
+        int out_n = 0;
+        resampled = sa3::resample_planar_linear(planar, n, ch, sample_rate, 44100, out_n);
+        n = out_n;
+        src = &resampled;
+    }
+    const int model_channels = sc_.out_channels / sc_.patch_size;
+    const int ds = sc_.patch_size * sc_.output_seg;
+    const int step = sc_.chunk ? 2 : 1;                       // SAME-S needs an even frame count
+    T = std::max(1, (n + ds - 1) / ds);
+    T = (T + step - 1) / step * step;
+    const int stride = T * ds;
+    std::vector<float> canvas((size_t)model_channels * stride, 0.0f);
+    for (int c = 0; c < model_channels; ++c)
+        std::copy_n(src->data() + (size_t)std::min(c, ch - 1) * n, std::min(n, stride), canvas.data() + (size_t)c * stride);
+
+    ae_loras_.clear();
+    if (!AE_.ctx) AE_ = load_gguf(paths_.same.c_str(), backend_);
+    ensure_ae_loras(AE_);
+    const std::function<void()> release = [this, &opts]() {
+        if (!opts.keep_models) { AE_.free(); ae_applied_.clear(); }
+    };
+    std::vector<float> z = encode_frames(canvas.data(), stride, T, opts.chunk_size, opts.overlap,
+                                         {opts.should_cancel, opts.on_progress, release});
+    release();
+    return z;
+}
+
 inline GenResult Pipeline::generate(const GenParams& params) {
     const bool prof = profile_enabled();
     throw_if_cancelled(params.should_cancel);
@@ -1235,14 +1679,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         (decode_chunk_size > 0 && decode_overlap >= decode_chunk_size))
         throw std::runtime_error("invalid decode_chunk_size/decode_overlap");
 
-    int same_l_flash_mode = sc.chunk ? 0 : nn::same_flash_attn_mode();
-    if (same_l_flash_mode == 2) {
-        const char* bn = ggml_backend_name(shared_backend);
-        if (bn && (strstr(bn, "CUDA") || strstr(bn, "ROCm") || strstr(bn, "HIP"))) {
-            fprintf(stderr, "[sa3] SA3_SAME_FLASH_ATTN=local is unsupported on %s; falling back to full\n", bn);
-            same_l_flash_mode = 1;
-        }
-    }
+    const int same_l_flash_mode = same_flash_mode();
     const bool same_l_flash_attn = same_l_flash_mode != 0;
     const int ds = sc.patch_size * sc.output_seg;
     // NOTE: LoRA/DoRA adapters are applied later, right after the DiT is loaded (before sampling).
@@ -1363,6 +1800,19 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         pad_frames = std::max(pad_frames, cover - eff_frames);
     }
     const int T = eff_frames + pad_frames;
+    // A beat grid resampled to another length is a smear of small bumps, so a caller can pin the length.
+    if (!params.latch_guides.empty() && params.latch_frames > 0 && params.latch_frames != T)
+        throw std::invalid_argument("latch: the curves are for " + std::to_string(params.latch_frames)
+                                    + " latent frames, this render has " + std::to_string(T));
+    // Headroom as each path sizes its canvas. Inpaint conditions on its whole canvas (so nothing is
+    // masked) unless the caller sets conditioning_seconds_total.
+    int n_valid = 0;
+    if (params.padding_mask) {
+        const float headroom = inpaint ? params.inpaint_padding_sec
+                             : has_init ? 6.0f : std::max(0.0f, duration_padding_sec);
+        n_valid = sa3::padding_valid_frames(conditioned_secs, headroom, samples_per_frame, T);
+        printf("padding mask: %d of %d latent frames valid\n", n_valid, T);
+    }
     const int cond_dim = tc.dim, ctx_len = max_len + 1;
     const int N = T * dc.io;
     if (same_l_flash_attn) {
@@ -1372,7 +1822,20 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         fprintf(stderr, "[sa3] SAME-L %s flash attention enabled: F16 band mask %.1f MiB\n",
                 same_l_flash_mode == 2 ? "local" : "full", mask_mib);
     }
-    const float sigma_max = (has_init && !inpaint) ? init_noise_level : 1.0f;
+    const bool from_latent = !params.latent_in.empty(), renoise_latent = from_latent && params.regenerate.empty();
+    if (from_latent && (has_init || inpaint))
+        throw std::invalid_argument("latent_in cannot be combined with init audio");
+    if (!from_latent && (!params.regenerate.empty() || !params.hold_depth.empty()))
+        throw std::invalid_argument("regenerate and hold_depth need latent_in");
+    if (from_latent && params.latent_in.size() % (size_t)dc.io != 0)
+        throw std::invalid_argument("latent_in is not a whole number of latent frames");
+    if (!params.regenerate.empty() && (dc.local_dim <= 0 || !params.hold_depth.empty()))
+        throw std::invalid_argument(dc.local_dim <= 0 ? "this model cannot inpaint (dit.local_dim is 0)"
+                                                      : "regenerate and hold_depth cannot be combined");
+    if (!params.hold_depth.empty() && params.hold_depth.size() != (size_t)T)
+        throw std::invalid_argument("hold_depth has " + std::to_string(params.hold_depth.size())
+                                    + " values, this render has " + std::to_string(T) + " latent frames");
+    const float sigma_max = ((has_init && !inpaint) || renoise_latent) ? init_noise_level : 1.0f;
     if (inpaint && (!has_init || dc.local_dim <= 0))
         throw std::runtime_error("inpaint needs init audio + a DiT with local-cond weights (dit.local_dim>0)");
 
@@ -1519,6 +1982,11 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     std::vector<float> sigmas = sa3::make_sa3_schedule(steps, sigma_max, schedule_frames,
                                                        dist_shift, ds_p1, ds_p2, ds_p3, ds_p4,
                                                        params.legacy_schedule);
+    if (!params.sigmas.empty()) {
+        if (params.sigmas.size() != (size_t)steps + 1 || std::fabs(params.sigmas[0] - sigma_max) > 1e-4f)
+            throw std::invalid_argument("sigmas must be steps + 1 values starting at the render's noise level");
+        sigmas = params.sigmas;
+    }
 
     // ---------- audio2audio: encode init audio -> latent z_init [latent, T] ----------
     // ---------- automation lanes ----------
@@ -1579,63 +2047,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         if (!AE.ctx) AE = load_gguf(paths_.same.c_str(), backend_);
         ensure_ae_loras(AE);
         z_init.resize(N);
-        struct EncodeGraph {
-            ggml_context* ctx = nullptr;
-            ggml_cgraph* graph = nullptr;
-            ggml_gallocr_t alloc = nullptr;
-            ggml_tensor* audio = nullptr;
-            ggml_tensor* pos = nullptr;
-            ggml_tensor* mask = nullptr;
-            ggml_tensor* pos2 = nullptr;
-            ggml_tensor* mask2 = nullptr;
-            ggml_tensor* z = nullptr;
-            int T = 0, n_samp = 0, n_ch = 0, Nenc = 0, N2 = 0;
-        };
-        auto build_encode_graph = [&](int run_T) {
-            EncodeGraph eg;
-            eg.T = run_T;
-            eg.n_samp = run_T * ds;
-            eg.n_ch = sc.out_channels / sc.patch_size;
-            eg.Nenc = run_T * sc.sub_chunk;
-            eg.N2 = sc.chunk ? eg.Nenc + 2*sc.shift : 0;
-            ggml_init_params encp = { (size_t)512*1024*1024, nullptr, true };
-            eg.ctx = ggml_init(encp);
-            eg.audio = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.n_samp, eg.n_ch);
-            eg.pos = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.Nenc);
-            eg.mask = sc.chunk ? ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.Nenc, eg.Nenc)
-                    : same_l_flash_mode == 1 ? ggml_new_tensor_4d(eg.ctx, GGML_TYPE_F16, eg.Nenc, eg.Nenc, 1, 1)
-                    : same_l_flash_mode == 2 ? ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk)
-                                             : ggml_new_tensor_3d(eg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, eg.Nenc/sc.sub_chunk);
-            ggml_set_input(eg.audio); ggml_set_input(eg.pos); ggml_set_input(eg.mask);
-            if (sc.chunk) {
-                eg.pos2 = ggml_new_tensor_1d(eg.ctx, GGML_TYPE_I32, eg.N2);
-                eg.mask2 = ggml_new_tensor_2d(eg.ctx, GGML_TYPE_F32, eg.N2, eg.N2);
-                ggml_set_input(eg.pos2); ggml_set_input(eg.mask2);
-            }
-            eg.z = ggml_cont(eg.ctx, sa3::same_encode(eg.ctx, AE, eg.audio, sc, run_T, eg.pos, eg.mask, eg.pos2, eg.mask2).z);
-            ggml_set_output(eg.z);
-            eg.graph = ggml_new_graph_custom(eg.ctx, 32768, false);
-            ggml_build_forward_expand(eg.graph, eg.z);
-            eg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
-            ggml_gallocr_alloc_graph(eg.alloc, eg.graph);
-            return eg;
-        };
-        auto free_encode_graph = [&](EncodeGraph& eg) {
-            if (eg.alloc) ggml_gallocr_free(eg.alloc);
-            if (eg.ctx) ggml_free(eg.ctx);
-            eg = EncodeGraph{};
-        };
-        auto run_encode_graph = [&](EncodeGraph& eg, const float* audio_src, std::vector<float>& out) {
-            ggml_backend_tensor_set(eg.audio, audio_src, 0, (size_t)eg.n_samp*eg.n_ch*sizeof(float));
-            set_positions(eg.pos, eg.Nenc);
-            set_swa_bias(eg.mask, sc, eg.Nenc);
-            if (sc.chunk) set_positions(eg.pos2, eg.N2);
-            if (!compute_checked(AE.backend, eg.graph, "SAME encode")) return false;
-            out.resize((size_t)sc.latent * eg.T);
-            ggml_backend_tensor_get(eg.z, out.data(), 0, out.size()*sizeof(float));
-            return true;
-        };
-
         // Inpaint reads z_init only where the mask keeps the input, so a window running to the end
         // of the canvas lets the encode stop early; rows past enc_T stay zero and are masked out.
         const bool chunk_path = encode_chunk_size > 0 && !sc.chunk;
@@ -1646,69 +2057,14 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         if (enc_T < T)
             printf("init encode: %d of %d frames (%.2fs of %.2fs); the rest is regenerated\n",
                    enc_T, T, enc_T * (float)ds / 44100.0f, T * (float)ds / 44100.0f);
-        const bool can_chunk_encode = chunk_path && enc_T >= encode_chunk_size;
-        if (encode_chunk_size > 0 && sc.chunk)
-            fprintf(stderr, "warning: outer chunked encode is only enabled for SAME-L; using monolithic SAME-S encode\n");
+        const std::vector<float> zenc = encode_frames(init_audio.data(), init_L, enc_T, encode_chunk_size, encode_overlap,
+                                                    {params.should_cancel, params.on_progress, release_all_for_frugal_cancel});
+        std::copy(zenc.begin(), zenc.end(), z_init.begin());
+    }
 
-        if (params.on_progress) params.on_progress({"encoding", 0, 1, 0.02f});
-        if (!can_chunk_encode) {
-            throw_if_cancelled(params.should_cancel);
-            EncodeGraph eg = build_encode_graph(enc_T);
-            // The canvas is planar with a stride of T frames; a shorter encode needs its own.
-            std::vector<float> compact;
-            const float* enc_src = init_audio.data();
-            if (enc_T < T) {
-                compact.resize((size_t)eg.n_samp * eg.n_ch);
-                for (int c = 0; c < eg.n_ch; c++)
-                    memcpy(&compact[(size_t)c*eg.n_samp], &init_audio[(size_t)c*init_L],
-                           (size_t)eg.n_samp*sizeof(float));
-                enc_src = compact.data();
-            }
-            std::vector<float> zenc;
-            const bool encoded = run_encode_graph(eg, enc_src, zenc);
-            free_encode_graph(eg);
-            if (!encoded) throw_backend_failure();
-            std::copy(zenc.begin(), zenc.end(), z_init.begin());
-            throw_if_cancelled(params.should_cancel);
-            if (params.on_progress) params.on_progress({"encoding", 1, 1, 0.1f});
-        } else {
-            // Mirrors stable_audio_3.models.autoencoders encode_audio/decode_audio chunk stitching:
-            // final chunk is anchored to the end; inner chunk edges drop half the overlap.
-            const std::vector<ChunkTile> tiles = plan_chunks(enc_T, encode_chunk_size, encode_overlap);
-            fprintf(stderr, "[sa3] chunked SAME-L encode: %zu chunks, size=%d overlap=%d\n",
-                    tiles.size(), encode_chunk_size, encode_overlap);
-
-            EncodeGraph eg = build_encode_graph(encode_chunk_size);
-            std::vector<float> audio_chunk((size_t)eg.n_samp * eg.n_ch);
-            std::vector<float> zchunk;
-            bool cancelled = false;
-            for (size_t i = 0; i < tiles.size(); i++) {
-                if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-                const ChunkTile& tl = tiles[i];   // encode is native latent-frame: no stride scaling
-                const int sample_st = tl.src * ds;
-                for (int c = 0; c < eg.n_ch; c++)
-                    memcpy(&audio_chunk[(size_t)c*eg.n_samp],
-                           &init_audio[(size_t)c*init_L + sample_st],
-                           (size_t)eg.n_samp*sizeof(float));
-                if (!run_encode_graph(eg, audio_chunk.data(), zchunk)) break;
-
-                const int target_start = tl.out + tl.left;
-                const int copy_count = tl.right - tl.left;
-                for (int t = 0; t < copy_count; t++)
-                    memcpy(&z_init[(size_t)(target_start + t)*sc.latent],
-                           &zchunk[(size_t)(tl.left + t)*sc.latent],
-                           (size_t)sc.latent*sizeof(float));
-                if (params.on_progress)
-                    params.on_progress({"encoding", (int)(i+1), (int)tiles.size(),
-                                        0.02f + 0.08f * (float)(i+1) / (float)tiles.size()});
-                if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-            }
-            free_encode_graph(eg);
-            if (!backend_error.empty())
-                throw_backend_failure();
-            if (cancelled)
-                throw_cancelled_after_frugal_cleanup();
-        }
+    if (from_latent) {
+        z_init.assign((size_t)N, 0.0f);
+        std::copy_n(params.latent_in.begin(), std::min(params.latent_in.size(), (size_t)N), z_init.begin());
     }
 
     if (sampler != sampling::Sampler::PingPong)
@@ -1742,9 +2098,24 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         sa3::sampling::rf_impose_prefix(host_x.data(), z_init.data(), prefix_noise.data(),
                                         prefix_noise.size(), sigmas.front());
     }
-    if (has_init && !inpaint)
+    if ((has_init && !inpaint) || renoise_latent)
         for (int j = 0; j < N; j++) host_x[j] = z_init[j]*(1.0f - sigma_max) + host_x[j]*sigma_max;
+    // Held frames follow one fixed noise of their own, as stable_audio_3's hold callback does.
+    std::vector<float> hold_noise;
+    if (!params.hold_depth.empty()) {
+        hold_noise.resize((size_t)N);
+        sa3::Rng(seed ^ 0x5bd1e995u).fill_normal(hold_noise.data(), hold_noise.size());
+        parity.put("hold_noise.f32", hold_noise.data(), hold_noise.size());
+    }
+    auto hold = [&](float t) {
+        for (size_t f = 0; f < params.hold_depth.size(); f++) {
+            if (params.hold_depth[f] >= t) continue;
+            for (size_t j = f * (size_t)dc.io; j < (f + 1) * (size_t)dc.io; j++)
+                host_x[j] = (1.0f - t) * z_init[j] + t * hold_noise[j];
+        }
+    };
     parity.put("noise0.f32", host_x.data(), host_x.size());
+    parity.put("stepnoise.f32", stepnoise.data(), stepnoise.size());   // ping-pong only
     parity.put("sigmas.f32", sigmas.data(), sigmas.size());
 
     // ---------- inpaint: build local_add_cond = [mask(1) | z_init*mask(256)] ----------
@@ -1760,6 +2131,18 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
         printf("inpaint: regenerating frames [%d,%d) of %d (%.2f-%.2fs), keeping the rest\n",
                f0, f1, T, f0 * (float)ds / 44100.0f, f1 * (float)ds / 44100.0f);
+    } else if (!params.regenerate.empty()) {
+        localb.assign((size_t)dc.local_dim * T, 0.0f);
+        std::vector<char> redo((size_t)T, 0);
+        for (const auto& [from, to] : params.regenerate)
+            for (int t = std::max(0, from); t < std::min(T, to); t++) redo[(size_t)t] = 1;
+        for (int t = 0; t < T; t++) {
+            if (redo[(size_t)t]) continue;
+            localb[(size_t)t * dc.local_dim] = 1.0f;
+            std::copy_n(&z_init[(size_t)t * dc.io], dc.io, &localb[(size_t)t * dc.local_dim + 1]);
+        }
+        printf("inpaint: regenerating %d of %d latent frames in %zu window(s)\n",
+               (int)std::count(redo.begin(), redo.end(), 1), T, params.regenerate.size());
     } else if (dc.local_dim > 0 && !(getenv("SA3_LOCAL_ZEROS") && !strcmp(getenv("SA3_LOCAL_ZEROS"), "0"))) {
         // Run the local-cond block on an all-zero [mask | masked_input] (mask 0 = "generate
         // everything"), as stable_audio_3's generate() always does when nothing is inpainted. Zero
@@ -1770,6 +2153,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         // for A/B against older output.
         localb.assign((size_t)dc.local_dim * T, 0.0f);
     }
+
+    parity.put("local.f32", localb.data(), localb.size());
 
     // Free T5 (and AE if it was loaded for init audio) before DiT sampling.
     // DiT needs ~3.0 GB; with T5 (~1.2 GB) and/or AE (~1.6 GB) also resident,
@@ -1969,6 +2354,34 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     };
     ggml_tensor* vel = nullptr;
     ggml_cgraph* gf_dit = nullptr;
+    // Optional decoupled cross-attention control adapter (scalar or timeseries, [-1, 1] contract).
+    sa3::GgufModel ctrl_model;
+    sa3::ControlConfig ctrl_cfg;
+    sa3::DitControl dit_ctrl;
+    std::vector<float> ctrl_cond_buf, ctrl_uncond_buf;
+    int ctrl_T = 0;
+    if (!params.controls.empty()) {
+        if (params.controls.size() > 1)
+            throw std::invalid_argument("only one --control adapter is supported currently");
+        if (use_lanes)
+            throw std::invalid_argument("--control is not supported with --lane automation yet");
+        const auto& cin = params.controls[0];
+        ctrl_model = sa3::load_gguf(cin.path.c_str(), DIT.backend);
+        ctrl_cfg = sa3::ControlConfig::from(ctrl_model);
+        if (ctrl_cfg.mode == "timeseries") {
+            sa3::encode_timeseries_control_tokens(ctrl_model, ctrl_cfg, cin, T,
+                                                  ctrl_cond_buf, ctrl_uncond_buf, ctrl_T);
+        } else {
+            const float v = cin.values.empty() ? 0.0f : cin.values[0];
+            sa3::encode_scalar_control_tokens(ctrl_model, ctrl_cfg, v, cin.raw_units,
+                                              ctrl_cond_buf, ctrl_uncond_buf, ctrl_T);
+        }
+        dit_ctrl.W = &ctrl_model;
+        dit_ctrl.gain = cin.gain;
+        dit_ctrl.active = (ctrl_T > 0);
+        printf("control: loaded %s (mode=%s, field=%s, T_ctrl=%d, gain=%.2f)\n",
+               cin.path.c_str(), ctrl_cfg.mode.c_str(), ctrl_cfg.field.c_str(), ctrl_T, cin.gain);
+    }
     auto build_dit_graph = [&]() {
         double tp_dit = wall_time_s();
         x_in  = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.io, T);
@@ -1978,6 +2391,10 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         pos_d = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, S);
         ones  = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, 1);
         for (ggml_tensor* t : {x_in, tfeat, cross, glob, pos_d, ones}) ggml_set_input(t);
+        if (dit_ctrl.active) {
+            dit_ctrl.tokens = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, ctrl_cfg.control_dim, ctrl_T);
+            ggml_set_input(dit_ctrl.tokens);
+        }
         if (!localb.empty()) { local = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, dc.local_dim, T); ggml_set_input(local); }
         if (!envS.empty()) {
             denv.eS = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, S);
@@ -2009,7 +2426,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                        params.lane_isolation, params.lane_isolation_until);
             }
             ggml_tensor* v0 = sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local, map_of(0),
-                                               false, nullptr, iso_mask);
+                                               false, nullptr, iso_mask, nullptr, n_valid);
             ggml_tensor* acc = v0;
             for (size_t k = 0; k < lanes.size(); k++) {
                 LaneIn& li = lane_in[k];
@@ -2021,14 +2438,16 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                     ggml_set_input(li.cross);
                 }
                 ggml_tensor* vk = sa3::dit_forward(dctx, DIT, x_in, tfeat, li.cross ? li.cross : cross, glob,
-                                                   pos_d, ones, dc, local, map_of(k + 1), false, nullptr, iso_mask);
+                                                   pos_d, ones, dc, local, map_of(k + 1), false, nullptr, iso_mask,
+                                                   nullptr, n_valid);
                 acc = ggml_add(dctx, acc, ggml_mul(dctx, ggml_sub(dctx, vk, v0), li.e));   // broadcast over io
             }
             vel = ggml_cont(dctx, acc);
         } else {
             vel = ggml_cont(dctx, sa3::dit_forward(dctx, DIT, x_in, tfeat, cross, glob, pos_d, ones, dc, local,
                                                    dit_functional_.active ? &dit_functional_.map : nullptr,
-                                                   false, denv.eS ? &denv : nullptr));
+                                                   false, denv.eS ? &denv : nullptr, nullptr,
+                                                   dit_ctrl.active ? &dit_ctrl : nullptr, n_valid));
         }
         ggml_set_output(vel);
         gf_dit = ggml_new_graph_custom(dctx, 32768 * (1 + lane_in.size()), false);
@@ -2041,6 +2460,77 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         profile_log(prof, "dit_alloc", wall_time_s() - tp_dit);
     };
     build_dit_graph();
+    // Optional LatCH Training-Free Guidance heads (loaded on DIT.backend, reused across steps).
+    struct ActiveLatch {
+        std::unique_ptr<sa3::LatchRunner> runner;
+        std::vector<float> target;   // [out_channels * T] in model domain
+        float weight = 1.0f;
+        int start_step = 0;
+        int end_step = 0;
+        std::vector<float> scale;   // per-step window-normalized weights (latch_guided.py:_window_scale)
+        std::string loss_type;
+    };
+    std::vector<ActiveLatch> latches;
+    if (!params.latch_guides.empty()) {
+        auto latch_memory = std::make_shared<sa3::LatchMemory>();
+        for (const auto& gs : params.latch_guides) {
+            ActiveLatch al;
+            al.runner = std::make_unique<sa3::LatchRunner>();
+            al.runner->load(gs.path, DIT.backend);
+            al.runner->build(T, latch_memory);
+            const auto& lc = al.runner->cfg;
+            std::vector<float> mapped(gs.values.size());
+            for (size_t k = 0; k < gs.values.size(); k++) {
+                mapped[k] = gs.raw_units
+                    ? ((lc.norm.standardized && lc.norm.raw_std > 1e-8f)
+                        ? (gs.values[k] - lc.norm.raw_mean) / lc.norm.raw_std : gs.values[k])
+                    : sa3::control::norm_to_model(gs.values[k], lc.norm);
+            }
+            al.target = sa3::latch_guide::guide_target(mapped, lc.out_channels, T);
+            al.weight = gs.weight;
+            // Match latch_guided.py: int(num_steps * start_pct), int(num_steps * end_pct)
+            al.start_step = (int)(gs.start_pct * (float)steps);
+            al.end_step = (int)(gs.end_pct * (float)steps);
+            al.scale = sa3::latch_guide::window_scale(sigmas, al.start_step, al.end_step, "alpha");
+            al.loss_type = gs.loss_override.empty() ? lc.loss_type : gs.loss_override;
+            if (!sa3::latch_guide::is_known_loss(al.loss_type))   // fail before sampling, not in the middle of it
+                throw std::invalid_argument("latch: unknown loss type '" + al.loss_type + "' for " + gs.path);
+            printf("latch: loaded %s (feat=%s, C=%d, T=%d, loss=%s, steps=[%d,%d))\n",
+                   gs.path.c_str(), lc.feature_name.c_str(), lc.out_channels, T,
+                   al.loss_type.c_str(), al.start_step, al.end_step);
+            latches.push_back(std::move(al));
+        }
+    }
+    const float auto_gain = latches.empty() ? 0.0f : latches[0].runner->cfg.default_gain;
+    const float latch_rho = (params.latch_rho < 0.0f) ? auto_gain : params.latch_rho;
+    const float latch_mu  = (params.latch_mu  < 0.0f) ? auto_gain : params.latch_mu;
+    if (!latches.empty()) {
+        printf("latch: guidance rho=%.3f%s mu=%.3f%s (per-guide weight is relative)\n",
+               latch_rho, (params.latch_rho < 0.0f ? " [auto]" : ""),
+               latch_mu,  (params.latch_mu  < 0.0f ? " [auto]" : ""));
+    }
+    std::vector<float> l_pred, l_up, l_gx, l_gsum, l_z0, l_zin, l_vguided;
+    std::mt19937 latch_rng((uint32_t)(params.seed ^ 0x9e3779b9u));
+    std::normal_distribution<float> latch_nd(0.0f, 1.0f);
+    auto eval_latch_grad = [&](const std::vector<float>& xin, float tval, int step_i, std::vector<float>& gsum) {
+        gsum.assign(xin.size(), 0.0f);
+        bool any = false;
+        for (auto& al : latches) {
+            if (step_i < al.start_step || step_i >= al.end_step) continue;
+            const float st = (step_i >= 0 && (size_t)step_i < al.scale.size()) ? al.scale[(size_t)step_i] : 0.0f;
+            const float w = al.weight * st;
+            if (w == 0.0f) continue;
+            any = true;
+            const auto& lc = al.runner->cfg;
+            al.runner->forward(xin, tval, l_pred);
+            sa3::latch_guide::criterion_and_grad(al.loss_type, l_pred, al.target,
+                                                 lc.out_channels, T, lc.huber_beta, l_up);
+            for (float& u : l_up) u *= w;
+            al.runner->backward_vjp(xin, tval, l_up, l_gx);
+            for (size_t j = 0; j < gsum.size(); j++) gsum[j] += l_gx[j];
+        }
+        return any;
+    };
     std::vector<int32_t> posb(S); for (int i = 0; i < S; i++) posb[i] = i;
     const float one = 1.0f;
     std::vector<float> tf, vbuf(N), vbuf_unc, vcfg;   // vbuf = conditioned velocity; vcfg = guided (CFG)
@@ -2069,9 +2559,20 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         ggml_backend_tensor_set(pos_d, posb.data(),   0, posb.size()*sizeof(int32_t));
         ggml_backend_tensor_set(ones,  &one, 0, sizeof(float));
         if (local) ggml_backend_tensor_set(local, localb.data(), 0, localb.size()*sizeof(float));
+        if (dit_ctrl.active && dit_ctrl.tokens)
+            ggml_backend_tensor_set(dit_ctrl.tokens, ctrl_cond_buf.data(), 0, ctrl_cond_buf.size()*sizeof(float));
         set_env();
         set_lanes(false);
         parity.get("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
+        if (!latches.empty()) hold(sigmas[i]);     // stable_audio_3's guided sampler calls back before the head
+        // LatCH Seam 1: variance guidance on host_x at true t = sigmas[i] before DiT forward.
+        if (!latches.empty() && latch_rho > 0.0f) {
+            if (eval_latch_grad(host_x, sigmas[i], i, l_gsum)) {
+                for (float& g : l_gsum) g *= latch_rho;
+                sa3::latch_guide::soft_clip_step(l_gsum, host_x, params.latch_softclip);
+                for (size_t j = 0; j < host_x.size(); j++) host_x[j] -= l_gsum[j];
+            }
+        }
         ggml_backend_tensor_set(x_in,  host_x.data(), 0, N*sizeof(float));
         expo_features(sigmas[i], tf, dc.time_dim, dc.time_min_freq, dc.time_max_freq);
         ggml_backend_tensor_set(tfeat, tf.data(), 0, tf.size()*sizeof(float));
@@ -2095,6 +2596,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             ggml_backend_tensor_set(pos_d, posb.data(), 0, posb.size()*sizeof(int32_t));
             ggml_backend_tensor_set(ones,  &one, 0, sizeof(float));
             if (local) ggml_backend_tensor_set(local, localb.data(), 0, localb.size()*sizeof(float));
+            if (dit_ctrl.active && dit_ctrl.tokens)
+                ggml_backend_tensor_set(dit_ctrl.tokens, ctrl_uncond_buf.data(), 0, ctrl_uncond_buf.size()*sizeof(float));
             set_env();
             set_lanes(true);
             ggml_backend_tensor_set(cross, uncond_crossb.data(), 0, uncond_crossb.size()*sizeof(float));
@@ -2104,14 +2607,44 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             vbuf_unc.resize(N); vcfg.resize(N);
             ggml_backend_tensor_get(vel, vbuf_unc.data(), 0, N*sizeof(float));
             sa3::cfg_combine(vcfg, vbuf, vbuf_unc, host_x, N, dc.io, T, tcur,
-                             cfg_scale, apg_scale, cfg_rescale, cfg_norm_threshold);
+                             cfg_scale, apg_scale, cfg_rescale, cfg_norm_threshold, n_valid);
             v_use = vcfg.data();
         }
         parity.put("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
         parity.put("step" + std::to_string(i) + "_v.f32", v_use, (size_t)N);
+        // LatCH Seam 2: mean guidance on clean estimate z0 at t=0 before sampler step.
+        if (!latches.empty() && latch_mu > 0.0f) {
+            l_z0.resize((size_t)N);
+            for (int j = 0; j < N; j++) l_z0[(size_t)j] = host_x[(size_t)j] - tcur * v_use[j];
+            bool guided_any = false;
+            for (int it = 0; it < std::max(1, params.latch_n_iter); it++) {
+                l_zin.resize((size_t)N);
+                if (params.latch_gamma > 0.0f) {
+                    for (int j = 0; j < N; j++) l_zin[(size_t)j] = l_z0[(size_t)j] + params.latch_gamma * latch_nd(latch_rng);
+                } else {
+                    l_zin = l_z0;
+                }
+                if (!eval_latch_grad(l_zin, 0.0f, i, l_gsum)) break;
+                guided_any = true;
+                for (float& g : l_gsum) g *= latch_mu;
+                sa3::latch_guide::soft_clip_step(l_gsum, l_z0, params.latch_softclip);
+                for (int j = 0; j < N; j++) l_z0[(size_t)j] -= l_gsum[(size_t)j];
+            }
+            if (guided_any) {
+                const float denom = std::max(tcur, 1e-6f);
+                l_vguided.resize((size_t)N);
+                for (int j = 0; j < N; j++) l_vguided[(size_t)j] = (host_x[(size_t)j] - l_z0[(size_t)j]) / denom;
+                v_use = l_vguided.data();
+            }
+        }
+        // Kept frames are re-noised as each reference sampler does: on the x the ODE step starts from,
+        // but after ping-pong's re-noising.
+        const bool pingpong = sampler == sampling::Sampler::PingPong;
+        if (!pingpong && latches.empty()) hold(tcur);
         sampling::rf_sampler_step(sampler, host_x.data(), v_use,
                                   noise_steps ? stepnoise.data() + (size_t)i*N : nullptr,
                                   (size_t)N, tcur, tnext, dpmpp);
+        if (pingpong) hold(tnext);
         if (params.fixed_prefix)
             sa3::sampling::rf_impose_prefix(host_x.data(), z_init.data(), prefix_noise.data(),
                                             prefix_noise.size(), tnext);
@@ -2128,6 +2661,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     profile_log(prof, "dit_get_update", dit_download_update);
     profile_log(prof, "dit_total", wall_time_s() - t_dit_total);
     alloc_dit.reset();
+    latches.clear();                               // the decoder needs the room
     graph_context.reset();
     if (!keep_models) { DIT.free(); dit_loras_.clear(); dit_merged_ = false;
                        dit_functional_.free(); dit_adapters_.clear(); free_dit_passes(); }   // DiT gone -> next gen reloads a clean base
@@ -2135,6 +2669,29 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         throw_backend_failure();
     if (dit_cancelled)
         throw_cancelled_after_frugal_cleanup();
+
+    auto set_residency = [&]() {
+        if (!keep_models) {
+            AE.free(); ae_applied_.clear();
+            if (CD_) CD_->free();
+            nets_resident_ = false;      // frugal: free everything -> reload next call
+        } else {
+            nets_resident_ = true;       // resident: keep for next call, destructor frees
+        }
+    };
+    if (!params.decode) {
+        set_residency();
+        GenResult r;
+        r.sample_rate = 44100;
+        r.latent_sample_size = T;
+        r.conditioning_seconds_total = conditioned_secs;
+        r.conditioning_latent_frames = schedule_frames;
+        r.latent = std::move(host_x);
+        r.latent_channels = dc.io;
+        r.loudness = make_loudness_meta(params.loudness);
+        if (params.on_progress) params.on_progress({"done", steps, steps, 1.0f});
+        return r;
+    }
 
     // Load SAME for decode. DiT was freed above when !keep_models, freeing ~3.0 GB for
     // SAME's ~1.6 GB. For keep_models=true, AE is already resident from the init-encode
@@ -2146,144 +2703,24 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     parity.get("latent.f32", host_x.data(), host_x.size());
     parity.put("latent.f32", host_x.data(), host_x.size());
     LoudnessMeta loudness_meta = make_loudness_meta(params.loudness);
+    std::vector<float> sampled_latent = host_x;
     apply_latent_loudness(host_x, params.loudness, loudness_meta);
     if (params.should_cancel && params.should_cancel())
         throw_cancelled_after_frugal_cleanup();
 
     // ---------- decode -> samples ----------
-    const double t_dec_total = wall_time_s();
-    double dec_build = 0.0, dec_alloc = 0.0, dec_upload = 0.0, dec_compute = 0.0, dec_download = 0.0;
+    int n_ch = 0, n_samp = 0;
+    std::vector<float> ab = decode_frames(host_x.data(), T, decode_chunk_size, decode_overlap,
+                                          {params.should_cancel, params.on_progress, release_all_for_frugal_cancel},
+                                          n_ch, n_samp);
 
-    struct DecodeGraph {
-        int T = 0, Ndec = 0, N2 = 0, n_samp = 0, n_ch = 0;
-        ggml_context* ctx = nullptr;
-        ggml_tensor* z = nullptr;
-        ggml_tensor* pos = nullptr;
-        ggml_tensor* mask = nullptr;
-        ggml_tensor* pos2 = nullptr;
-        ggml_tensor* mask2 = nullptr;
-        ggml_tensor* audio = nullptr;
-        ggml_cgraph* graph = nullptr;
-        ggml_gallocr_t alloc = nullptr;
-    };
-    auto build_decode_graph = [&](int run_T) {
-        DecodeGraph dg;
-        dg.T = run_T;
-        dg.Ndec = run_T * sc.sub_chunk;
-        dg.N2 = sc.chunk ? dg.Ndec + 2*sc.shift : 0;
-        double ts = wall_time_s();
-        ggml_init_params eip = { (size_t)512*1024*1024, nullptr, true };
-        dg.ctx = ggml_init(eip);
-        dg.z = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, sc.latent, run_T);
-        dg.pos = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.Ndec);
-        dg.mask = sc.chunk ? ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.Ndec, dg.Ndec)
-                : same_l_flash_mode == 1 ? ggml_new_tensor_4d(dg.ctx, GGML_TYPE_F16, dg.Ndec, dg.Ndec, 1, 1)
-                : same_l_flash_mode == 2 ? ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F16, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk)
-                                         : ggml_new_tensor_3d(dg.ctx, GGML_TYPE_F32, 3*sc.sub_chunk, sc.sub_chunk, dg.Ndec/sc.sub_chunk);
-        ggml_set_input(dg.z); ggml_set_input(dg.pos); ggml_set_input(dg.mask);
-        if (sc.chunk) {
-            dg.pos2  = ggml_new_tensor_1d(dg.ctx, GGML_TYPE_I32, dg.N2);
-            dg.mask2 = ggml_new_tensor_2d(dg.ctx, GGML_TYPE_F32, dg.N2, dg.N2);
-            ggml_set_input(dg.pos2); ggml_set_input(dg.mask2);
-        }
-        dg.audio = ggml_cont(dg.ctx, sa3::same_decode(dg.ctx, AE, dg.z, sc, run_T, dg.pos, dg.mask, dg.pos2, dg.mask2).audio);
-        ggml_set_output(dg.audio);
-        dg.graph = ggml_new_graph_custom(dg.ctx, 32768, false);
-        ggml_build_forward_expand(dg.graph, dg.audio);
-        dec_build += wall_time_s() - ts;
-        ts = wall_time_s();
-        dg.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(AE.backend));
-        ggml_gallocr_alloc_graph(dg.alloc, dg.graph);
-        dec_alloc += wall_time_s() - ts;
-        dg.n_samp = (int)dg.audio->ne[0];
-        dg.n_ch = (int)dg.audio->ne[1];
-        return dg;
-    };
-    auto free_decode_graph = [&](DecodeGraph& dg) {
-        ggml_gallocr_free(dg.alloc);
-        ggml_free(dg.ctx);
-        dg = DecodeGraph{};
-    };
-    auto run_decode_graph = [&](DecodeGraph& dg, const float* z_src, std::vector<float>& out) {
-        double ts = wall_time_s();
-        ggml_backend_tensor_set(dg.z, z_src, 0, (size_t)sc.latent*dg.T*sizeof(float));
-        set_positions(dg.pos, dg.Ndec);
-        set_swa_bias(dg.mask, sc, dg.Ndec);
-        if (sc.chunk) set_positions(dg.pos2, dg.N2);
-        dec_upload += wall_time_s() - ts;
-        ts = wall_time_s();
-        if (!compute_checked(AE.backend, dg.graph, "SAME decode")) return false;
-        dec_compute += wall_time_s() - ts;
-        ts = wall_time_s();
-        out.resize((size_t)dg.n_samp*dg.n_ch);
-        ggml_backend_tensor_get(dg.audio, out.data(), 0, out.size()*sizeof(float));
-        dec_download += wall_time_s() - ts;
-        return true;
-    };
+    set_residency();
 
-    const bool can_chunk_decode = decode_chunk_size > 0 && !sc.chunk && T >= decode_chunk_size;
-    if (decode_chunk_size > 0 && sc.chunk)
-        fprintf(stderr, "warning: outer --chunked-decode is only enabled for SAME-L; using monolithic SAME-S decode\n");
-
-    const int n_ch = sc.out_channels / sc.patch_size;
-    const int n_samp = T * sc.patch_size * sc.output_seg;
-    std::vector<float> ab((size_t)n_samp*n_ch, 0.0f);
-    if (params.on_progress) params.on_progress({"decoding", 0, 1, 0.9f});   // decode spans 0.9..1.0
-    if (!can_chunk_decode) {
-        throw_if_cancelled(params.should_cancel);
-        DecodeGraph dg = build_decode_graph(T);
-        const bool decoded = run_decode_graph(dg, host_x.data(), ab);
-        free_decode_graph(dg);
-        if (!decoded) throw_backend_failure();
-        if (params.on_progress) params.on_progress({"decoding", 1, 1, 0.95f});  // match chunked path
-        if (params.should_cancel && params.should_cancel())
-            throw_cancelled_after_frugal_cleanup();
-    } else {
-        const std::vector<ChunkTile> tiles = plan_chunks(T, decode_chunk_size, decode_overlap);
-        fprintf(stderr, "[sa3] chunked SAME-L decode: %zu chunks, size=%d overlap=%d\n",
-                tiles.size(), decode_chunk_size, decode_overlap);
-        DecodeGraph dg = build_decode_graph(decode_chunk_size);
-        std::vector<float> zchunk((size_t)sc.latent * decode_chunk_size);
-        std::vector<float> chunk_audio;
-        const int chunk_samples = decode_chunk_size * ds;
-        bool cancelled = false;
-        for (size_t i = 0; i < tiles.size(); i++) {
-            if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-            const ChunkTile& tl = tiles[i];   // decode stitches in samples: scale the plan by ds
-            for (int t = 0; t < decode_chunk_size; t++)
-                memcpy(&zchunk[(size_t)t*sc.latent], &host_x[(size_t)(tl.src + t)*sc.latent], sc.latent*sizeof(float));
-            if (!run_decode_graph(dg, zchunk.data(), chunk_audio)) break;
-            if (params.on_progress)
-                params.on_progress({"decoding", (int)(i+1), (int)tiles.size(),
-                                    0.9f + 0.1f * (float)(i+1) / (float)tiles.size()});
-            const int target_start = (tl.out + tl.left) * ds;
-            const int copy_count = (tl.right - tl.left) * ds;
-            for (int c = 0; c < n_ch; c++)
-                memcpy(&ab[(size_t)c*n_samp + target_start],
-                       &chunk_audio[(size_t)c*chunk_samples + tl.left * ds],
-                       (size_t)copy_count*sizeof(float));
-            if (params.should_cancel && params.should_cancel()) { cancelled = true; break; }
-        }
-        free_decode_graph(dg);
-        if (!backend_error.empty())
-            throw_backend_failure();
-        if (cancelled)
-            throw_cancelled_after_frugal_cleanup();
-    }
-    profile_log(prof, "dec_build", dec_build);
-    profile_log(prof, "dec_alloc", dec_alloc);
-    profile_log(prof, "dec_upload", dec_upload);
-    profile_log(prof, "dec_compute", dec_compute);
-    profile_log(prof, "dec_download", dec_download);
-    profile_log(prof, "dec_total", wall_time_s() - t_dec_total);
-
-    if (!keep_models) {
-        AE.free(); ae_applied_.clear();
-        if (CD_) CD_->free();
-        nets_resident_ = false;      // frugal: free everything -> reload next call
-    } else {
-        nets_resident_ = true;       // resident: keep for next call, destructor frees
-    }
+    // Masked frames decode to garbage; stable_audio_3 mutes them. Only heard when the caller asks for
+    // more output than the conditioned length plus headroom.
+    if (n_valid > 0)
+        for (int64_t from = (int64_t)n_valid * samples_per_frame, c = 0; c < n_ch; c++)
+            for (int64_t i = from; i < n_samp; i++) ab[(size_t)(c*n_samp + i)] = 0.0f;
 
     // truncate the padded canvas back to the requested length (planar -> compact each channel)
     int out_n_samp = has_init && !inpaint ? init_src_n : eff_frames * sc.patch_size * sc.output_seg;
@@ -2318,6 +2755,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     r.conditioning_seconds_total = conditioned_secs;
     r.conditioning_latent_frames = schedule_frames;
     r.sampler = sampler;
+    r.latent = std::move(sampled_latent);
+    r.latent_channels = dc.io;
     return r;
 }
 

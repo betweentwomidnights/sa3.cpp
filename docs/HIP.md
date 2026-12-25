@@ -1,8 +1,18 @@
-# hip / rocm backend — UNTESTED, looking for an AMD tester 🙏
+# hip / rocm backend — validated on AMD RX 9070 XT (`gfx1201`)
 
-status: **scaffolded but never run.** the dev machines have NVIDIA + Apple GPUs, no AMD, so the
-ROCm/HIP backend is wired up (`SA3_HIP` cmake option, `./build.sh hip`) but has not been built or
-benchmarked on real hardware.
+status: **validated on Linux ROCm (AMD Radeon RX 9070 XT, `gfx1201`, 16 GB).** Clean build (`194/194`), byte-identical determinism across repeated runs, unit tests green (`sa3-dit-lin-functional-test`, `sa3-sampling-schedule-test`).
+
+### RX 9070 XT (`gfx1201`, RDNA 4) benchmark — 10 s medium F32, 8 steps, seed 42
+
+| Mode | `t5_compute` | `dit_compute` | `dec_compute` | Compute total | Cold wall |
+|---|---|---|---|---|---|
+| `SA3_FLASH_ATTN=0` | `103 ms` | `757 ms` | `317 ms` | **`1.18 s`** | `7.68 s` |
+| `SA3_FLASH_ATTN=1` (`full`) | `84 ms` | `725 ms` | `419 ms` | **`1.23 s`** | `6.16 s` |
+
+Determinism check: two consecutive `SA3_FLASH_ATTN=1` runs are **byte-identical** (`cmp`).
+Note: on F32 RDNA 4, `SA3_FLASH_ATTN=1` speeds up T5 (`-18%`) and DiT (`-4%`) slightly, while making the SAME-L decoder slower (`317 ms → 419 ms`).
+
+---
 
 > **if you're on ROCm — could you pretty please test this backend and report gen times?**
 > The whole sa3 stack is vanilla ggml with zero custom ops, and it already runs on CUDA/Vulkan/Metal,

@@ -88,6 +88,13 @@ if(SA3_HIP)
     set(GGML_HIP ON CACHE BOOL "" FORCE)
 endif()
 
+# Fast CPU matrix kernels. Standalone ggml leaves them out unless asked (llama.cpp asks); they make
+# CPU renders 1.6-2x faster on a Ryzen 9900X. -DGGML_LLAMAFILE=OFF still turns them off, and a build
+# folder configured before this line keeps its old OFF until that option is passed or the folder is new.
+if(NOT DEFINED GGML_LLAMAFILE_DEFAULT)
+    set(GGML_LLAMAFILE_DEFAULT ON)
+endif()
+
 # The pinned SA3 ggml fork carries the small autodiff/backend patch stack documented in
 # docs/GGML_FORK.md; the model itself still uses standard ggml operations.
 # Fresh checkouts that were not cloned with --recurse-submodules have an empty ggml/.
@@ -409,6 +416,8 @@ target_link_libraries(sa3-continuation-splice-test PRIVATE sa3)
 
 add_executable(sa3-sampling-schedule-test tests/sampling_schedule_test.cpp)
 target_link_libraries(sa3-sampling-schedule-test PRIVATE sa3)
+add_executable(sa3-padding-mask-test tests/padding_mask_test.cpp)
+target_link_libraries(sa3-padding-mask-test PRIVATE sa3)
 add_executable(sa3-lora-envelope-test tests/lora_envelope_test.cpp)
 target_link_libraries(sa3-lora-envelope-test PRIVATE sa3)
 add_executable(sa3-lora-filter-test tests/lora_filter_test.cpp)
@@ -426,6 +435,28 @@ target_link_libraries(sa3-backend-compute-status-test PRIVATE sa3)
 add_executable(sa3-set-wide-row-test tests/set_wide_row_test.cpp)
 target_link_libraries(sa3-set-wide-row-test PRIVATE sa3)
 
+add_executable(sa3-control-signal-test tests/control_signal_test.cpp)
+target_include_directories(sa3-control-signal-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+add_executable(sa3-latch-guidance-test tests/latch_guidance_test.cpp)
+target_include_directories(sa3-latch-guidance-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+add_executable(sa3-latch-probe tools/sa3-latch-probe.cpp)
+target_link_libraries(sa3-latch-probe PRIVATE sa3)
+
+add_executable(sa3-latch-memory-test tests/latch_memory_test.cpp)
+target_link_libraries(sa3-latch-memory-test PRIVATE sa3)
+
+add_executable(sa3-npy-test tests/npy_test.cpp)
+target_include_directories(sa3-npy-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_executable(sa3-work-dir-test tests/work_dir_test.cpp)
+target_include_directories(sa3-work-dir-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# These two check with assert(); Release defines NDEBUG, which would compile every check away.
+foreach(t sa3-control-signal-test sa3-latch-guidance-test)
+    target_compile_options(${t} PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+endforeach()
+
 if(SA3_BUILD_SAT)
     add_executable(sa3-sat-sampling-test tests/sat_sampling_test.cpp)
     target_link_libraries(sa3-sat-sampling-test PRIVATE sa3_sat)
@@ -437,6 +468,7 @@ if(BUILD_TESTING)
         add_test(NAME sa3-audio-analysis-cli-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/audio_analysis_cli_test.py" "$<TARGET_FILE:sa3-audio-analyze>")
         set_tests_properties(sa3-audio-analysis-cli-test PROPERTIES LABELS "non-gpu;audio")
     endif()
+    add_test(NAME sa3-padding-mask-test COMMAND sa3-padding-mask-test)
     add_test(NAME sa3-train-config-test COMMAND sa3-train-config-test)
     add_test(NAME sa3-train-cli-control-test COMMAND sa3-train-cli-control-test)
     add_test(NAME sa3-train-dataset-test COMMAND sa3-train-dataset-test)
@@ -468,6 +500,11 @@ if(BUILD_TESTING)
     add_test(NAME sa3-lora-resolve-test COMMAND sa3-lora-resolve-test)
     add_test(NAME sa3-backend-compute-status-test COMMAND sa3-backend-compute-status-test)
     add_test(NAME sa3-set-wide-row-test COMMAND sa3-set-wide-row-test)
+    add_test(NAME sa3-control-signal-test COMMAND sa3-control-signal-test)
+    add_test(NAME sa3-latch-guidance-test COMMAND sa3-latch-guidance-test)
+    add_test(NAME sa3-latch-memory-test COMMAND sa3-latch-memory-test)
+    add_test(NAME sa3-npy-test COMMAND sa3-npy-test)
+    add_test(NAME sa3-work-dir-test COMMAND sa3-work-dir-test)
     if(SA3_BUILD_SAT)
         add_executable(sa3-sat-time-stretch-test tests/sat_time_stretch_test.cpp)
         target_link_libraries(sa3-sat-time-stretch-test PRIVATE sa3)

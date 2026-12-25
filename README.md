@@ -1,4 +1,12 @@
-# sa3.cpp
+# sa3.cpp, latent forge branch
+
+> **This is a fork.** [sa3.cpp](https://github.com/betweentwomidnights/sa3.cpp) is by Kev (betweentwomidnights); go there
+> for the original, its releases and its issues. This branch, `forge/latents`, adds what the music app Latent Forge needs:
+> steering a render with small trained heads (LatCH), latents in and out, audio to audio and inpainting from a latent,
+> any DiT as the base model with the sampler it needs, and faster processor rendering.
+>
+> **[Everything worth knowing about this branch](docs/LATENT_FORGE.md)**: what is added, what behaves differently, how to
+> use it, memory and speed, how close it is to PyTorch, and what has not been tested. The rest of this README is Kev's.
 
 this repo began as a ggml implemention of stable-audio-3. now it supports every stable audio model, and includes native lora training. my main focus has been embedded applications using the c abi, but there is also a cli and web ui you can use to train loras and generate audio with.
 

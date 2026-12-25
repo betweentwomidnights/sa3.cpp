@@ -8,6 +8,7 @@
 #include "same_ae.h"
 #include "lora.h"
 #include "sa3_pipeline.h"
+#include "npy.h"
 #include "env.h"
 #include "rng.h"
 #include "wav.h"
@@ -65,8 +66,17 @@ int main(int argc, char** argv) {
     const char* adapters_dir = (env_ad && *env_ad) ? env_ad : nullptr; // --adapters-dir / SA3_ADAPTERS_DIR (else = models_dir)
     std::string prompt = "Upbeat funk groove with slap bass, bright horns, tight drums";
     const char* wav_p = "song.wav";
+    const char* latent_out_p = nullptr;   // --latent-out: the sampled latent as .npy (256, frames)
+    const char* audio_out_p = nullptr;    // --audio-out: the audio as float .npy (2, samples)
+    const char* decode_p = nullptr;       // --decode: a latent .npy to turn into audio (no generation)
+    const char* encode_p = nullptr;       // --encode: a float audio .npy (channels, samples) at 44.1 kHz to turn into a latent
     std::vector<std::pair<float,float>> lora_envelope;   // --lora-envelope: strength automation
     std::string lora_envelope_mode = "velocity";         // --lora-envelope-mode velocity|layer
+    std::vector<sa3::control::ControlInput> controls;    // --control PATH:VALUES[:GAIN] (values in [-1, 1])
+    std::vector<sa3::GenParams::LatchGuideSpec> latch_guides;
+    float latch_rho = -1.0f, latch_mu = -1.0f, latch_gamma = 0.3f, latch_softclip = 0.0f;
+    int latch_n_iter = 4;
+    std::string latch_loss;
     std::vector<sa3::GenParams::LoraLane> lanes;          // --lane ... (see usage)
     float lane_isolation = 0.0f, lane_isolation_until = 0.9f, lane_average_until = 0.0f;
     const char* init_p = nullptr;            // audio2audio / inpaint: source WAV (encoded to z_init)
@@ -85,6 +95,7 @@ int main(int argc, char** argv) {
     bool legacy_schedule = false;
     sa3::sampling::Sampler sampler = sa3::sampling::Sampler::Auto;   // --sampler
     float ds_p1 = 2000.0f, ds_p2 = -6.2f, ds_p3 = 0.0f, ds_p4 = 2.0f;   // LogSNR defaults (per-type, see --dist-shift)
+    bool padding_mask = false;                          // mask the padded canvas tail, as stable_audio_3 does without LatCH
     float duration_padding_sec = 6.0f;                  // text2music schedule headroom (0 = let the model end the piece)
     std::string negative_prompt;                        // CFG negative prompt (only used when cfg_scale != 1)
     float cfg_scale = 1.0f, cfg_rescale = 0.0f, apg_scale = 1.0f, cfg_norm_threshold = 0.0f;
@@ -107,11 +118,65 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--frames") && i+1 < argc) { frames = atoi(argv[++i]); frames_set = true; }
         else if (!strcmp(argv[i], "--duration") && i+1 < argc) { duration_sec = atof(argv[++i]); duration_set = true; }
         else if (!strcmp(argv[i], "--steps")  && i+1 < argc) steps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--control") && i+1 < argc) {
+            std::string spec = argv[++i];
+            size_t c1 = spec.find(':');
+            if (c1 == std::string::npos) {
+                fprintf(stderr, "--control expects PATH:VAL[,VAL...][:GAIN] (values in [-1, 1])\n");
+                return 1;
+            }
+            sa3::control::ControlInput ci;
+            ci.path = spec.substr(0, c1);
+            size_t c2 = spec.find(':', c1 + 1);
+            std::string vstr = (c2 == std::string::npos) ? spec.substr(c1 + 1) : spec.substr(c1 + 1, c2 - c1 - 1);
+            if (c2 != std::string::npos) ci.gain = (float)atof(spec.substr(c2 + 1).c_str());
+            size_t p = 0;
+            while (p < vstr.size()) {
+                size_t comma = vstr.find(',', p);
+                std::string tok = (comma == std::string::npos) ? vstr.substr(p) : vstr.substr(p, comma - p);
+                ci.values.push_back((float)atof(tok.c_str()));
+                if (comma == std::string::npos) break;
+                p = comma + 1;
+            }
+            controls.push_back(std::move(ci));
+        }
+        else if (!strcmp(argv[i], "--latch") && i+1 < argc) {
+            std::string spec = argv[++i];
+            size_t c1 = spec.find(':');
+            if (c1 == std::string::npos) {
+                fprintf(stderr, "--latch expects PATH:VAL[,VAL...][:WEIGHT] (values in [-1, 1])\n");
+                return 1;
+            }
+            sa3::GenParams::LatchGuideSpec gs;
+            gs.path = spec.substr(0, c1);
+            size_t c2 = spec.find(':', c1 + 1);
+            std::string vstr = (c2 == std::string::npos) ? spec.substr(c1 + 1) : spec.substr(c1 + 1, c2 - c1 - 1);
+            if (c2 != std::string::npos) gs.weight = (float)atof(spec.substr(c2 + 1).c_str());
+            size_t p = 0;
+            while (p < vstr.size()) {
+                size_t comma = vstr.find(',', p);
+                std::string tok = (comma == std::string::npos) ? vstr.substr(p) : vstr.substr(p, comma - p);
+                gs.values.push_back((float)atof(tok.c_str()));
+                if (comma == std::string::npos) break;
+                p = comma + 1;
+            }
+            latch_guides.push_back(std::move(gs));
+        }
+        else if (!strcmp(argv[i], "--latch-rho") && i+1 < argc) latch_rho = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-mu") && i+1 < argc) latch_mu = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-gamma") && i+1 < argc) latch_gamma = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-iter") && i+1 < argc) latch_n_iter = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-softclip") && i+1 < argc) latch_softclip = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--latch-loss") && i+1 < argc) latch_loss = argv[++i];
         else if (!strcmp(argv[i], "--threads") && i+1 < argc) { cpu_threads = atoi(argv[++i]); threads_set = true; }
         else if (!strcmp(argv[i], "--seed")   && i+1 < argc) seed = strtoll(argv[++i], nullptr, 10);
         else if (!strcmp(argv[i], "--rng")    && i+1 < argc) rng = argv[++i];
         else if (!strcmp(argv[i], "--rng-cuda-blocks") && i+1 < argc) rng_cuda_blocks = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out")    && i+1 < argc) wav_p = argv[++i];
+        else if (!strcmp(argv[i], "--latent-out") && i+1 < argc) latent_out_p = argv[++i];
+        else if (!strcmp(argv[i], "--audio-out")  && i+1 < argc) audio_out_p = argv[++i];
+        else if (!strcmp(argv[i], "--decode")     && i+1 < argc) decode_p = argv[++i];
+        else if (!strcmp(argv[i], "--encode")     && i+1 < argc) encode_p = argv[++i];
         else if (!strcmp(argv[i], "--init")   && i+1 < argc) init_p = argv[++i];
         else if (!strcmp(argv[i], "--init-noise-level") && i+1 < argc) init_noise_level = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--legacy-schedule")) legacy_schedule = true;
@@ -205,6 +270,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (!strcmp(argv[i], "--duration-padding") && i+1 < argc) duration_padding_sec = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--padding-mask")) padding_mask = true;
         else if (!strcmp(argv[i], "--negative-prompt") && i+1 < argc) negative_prompt = argv[++i];
         else if (!strcmp(argv[i], "--cfg-scale") && i+1 < argc) cfg_scale = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--cfg-rescale") && i+1 < argc) cfg_rescale = (float)atof(argv[++i]);
@@ -320,7 +386,7 @@ int main(int argc, char** argv) {
                         "                     [--lora-envelope SEC:AMT,SEC:AMT... [--lora-envelope-mode velocity|layer]]\n"
                         "                     [--lane NAME[+NAME...] --lane-envelope SEC:AMT,... [--lane-strength S] [--lane-prompt \"...\"] [--lane-layer-filter INDEX PATTERNS]...]...\n"
                         "                     [--lane-isolation B [--lane-isolation-until SIGMA]] [--lane-average-until SIGMA] [--duration SEC | --frames N] [--steps N] [--threads N] [--seed S] [--rng mt19937|torch-cuda [--rng-cuda-blocks N]]\n"
-                        "                     [--dist-shift LogSNR|Flux|Full|None [--dist-shift-params p1,p2,p3,p4]] [--legacy-schedule] [--duration-padding SEC]\n"
+                        "                     [--dist-shift LogSNR|Flux|Full|None [--dist-shift-params p1,p2,p3,p4]] [--legacy-schedule] [--duration-padding SEC] [--padding-mask]\n"
                         "                     [--sampler auto|pingpong|euler|dpmpp  default auto: pingpong, or euler on a base model]\n"
                         "                     [--cfg-scale S [--negative-prompt \"...\"] [--cfg-rescale R] [--cfg-interval min,max] [--apg-scale A] [--cfg-norm-threshold T]] [--out song.wav]\n"
                         "                     continuation splice (with --init + --inpaint-start): [--no-splice] [--mask-overlap SEC] [--splice-xfade SEC] [--no-splice-gain-match]\n");
@@ -386,6 +452,15 @@ int main(int argc, char** argv) {
     params.frames            = frames;
     params.target_n_samp     = target_n_samp;
     params.steps             = steps;
+    params.controls          = controls;
+    if (!latch_loss.empty())
+        for (auto& gs : latch_guides) gs.loss_override = latch_loss;
+    params.latch_guides      = latch_guides;
+    params.latch_rho         = latch_rho;
+    params.latch_mu          = latch_mu;
+    params.latch_gamma       = latch_gamma;
+    params.latch_n_iter      = latch_n_iter;
+    params.latch_softclip    = latch_softclip;
     const uint64_t seed_resolved = sa3::pick_seed(seed);   // -1 => random
     params.seed              = seed_resolved;
     params.rng               = rng;
@@ -404,6 +479,7 @@ int main(int argc, char** argv) {
     params.sampler           = sampler;
     params.ds_p1 = ds_p1; params.ds_p2 = ds_p2; params.ds_p3 = ds_p3; params.ds_p4 = ds_p4;
     params.duration_padding_sec = duration_padding_sec;
+    params.padding_mask = padding_mask;
     params.negative_prompt   = negative_prompt;
     params.cfg_scale = cfg_scale; params.cfg_rescale = cfg_rescale; params.apg_scale = apg_scale;
     params.cfg_norm_threshold = cfg_norm_threshold;
@@ -426,9 +502,34 @@ int main(int argc, char** argv) {
     try {
         sa3::Pipeline pipe;
         pipe.load(paths, cpu_threads);
+        if (decode_p || encode_p) {     // the autoencoder alone
+            sa3::CodecOpts codec;
+            codec.chunk_size = decode_p ? decode_chunk_size : encode_chunk_size;
+            codec.overlap    = decode_p ? decode_overlap    : encode_overlap;
+            if (decode_p) {
+                if (!audio_out_p) throw std::invalid_argument("--decode needs --audio-out");
+                int T = 0, ch = 0, n = 0;
+                const std::vector<float> z = sa3::npy::read_latent(std::filesystem::u8path(decode_p), pipe.latent_channels(), T);
+                const std::vector<float> audio = pipe.decode(z, T, codec, ch, n);
+                sa3::npy::write_planar(std::filesystem::u8path(audio_out_p), audio.data(), ch, n);
+                printf("decoded %d latent frames -> %s\n", T, audio_out_p);
+            } else {
+                if (!latent_out_p) throw std::invalid_argument("--encode needs --latent-out");
+                int ch = 0, n = 0, T = 0;
+                const std::vector<float> audio = sa3::npy::read_planar(std::filesystem::u8path(encode_p), ch, n);
+                const std::vector<float> z = pipe.encode(audio, ch, n, 44100, codec, T);
+                sa3::npy::write_latent(std::filesystem::u8path(latent_out_p), z.data(), T, pipe.latent_channels());
+                printf("encoded %d samples -> %s (%d frames)\n", n, latent_out_p, T);
+            }
+            return 0;
+        }
         sa3::GenResult r = pipe.generate(params);
         double tp = sa3::wall_time_s();
         sa3::write_wav_planar(wav_p, r.samples.data(), r.n_samp, r.n_ch, r.sample_rate);
+        if (latent_out_p)
+            sa3::npy::write_latent(std::filesystem::u8path(latent_out_p), r.latent.data(), r.latent_sample_size, r.latent_channels);
+        if (audio_out_p)
+            sa3::npy::write_planar(std::filesystem::u8path(audio_out_p), r.samples.data(), r.n_ch, r.n_samp);
         sa3::profile_log(prof, "write_wav", sa3::wall_time_s() - tp);
         const double elapsed = sa3::wall_time_s() - t_total0;
         printf("wrote %s  (audio %.2fs, elapsed %.2fs, seed %llu)\n",
