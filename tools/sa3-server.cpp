@@ -1259,11 +1259,7 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
         return ok;
     };
     if (!numbers("hold_depth", params.hold_depth) || !numbers("sigmas", params.sigmas)) return false;
-    if (!params.sigmas.empty() && (params.sigmas.size() != (size_t)params.steps + 1 || params.sigmas.front() <= 0.0f ||
-                                   params.sigmas.back() != 0.0f || !std::is_sorted(params.sigmas.rbegin(), params.sigmas.rend()))) {
-        perr = "sigmas must be steps + 1 values that never rise and end at 0";
-        return false;
-    }
+    if (perr = sa3::sigmas_error(params); !perr.empty()) return false;
     params.target_n_samp    = I("target_samples", init_path.empty() ? duration_target_samples : 0);
     // clamp to the requested canvas (frames*4096 samples); an unvalidated JSON int would
     // otherwise drive a huge truncation-buffer alloc in Pipeline::generate. 0 = auto.

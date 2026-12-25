@@ -943,6 +943,15 @@ inline float envelope_amount(const std::vector<std::pair<float, float>>& pts, fl
         }
     return pts.back().second;
 }
+// Why GenParams::sigmas cannot be used, or "" (also when it is empty, which keeps the model's own schedule).
+inline std::string sigmas_error(const GenParams& p) {
+    const std::vector<float>& s = p.sigmas;
+    if (s.empty()) return "";
+    const bool ok = s.size() == (size_t)p.steps + 1 && s.front() > 0.0f && s.front() <= 1.0f && s.back() == 0.0f &&
+                    std::all_of(s.begin(), s.end(), [](float v) { return std::isfinite(v); }) &&
+                    std::is_sorted(s.rbegin(), s.rend());
+    return ok ? "" : "sigmas must be steps + 1 values that never rise and end at 0";
+}
 inline std::string lora_lanes_error(const GenParams& p) {
     auto points_error = [](const std::vector<std::pair<float, float>>& env, const char* what) -> std::string {
         if (env.size() > kMaxEnvelopePoints) return std::string(what) + ": at most 256 envelope points";
@@ -1559,6 +1568,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     const bool prof = profile_enabled();
     throw_if_cancelled(params.should_cancel);
     if (std::string e = lora_lanes_error(params); !e.empty()) throw std::invalid_argument(e);
+    if (std::string e = sigmas_error(params); !e.empty()) throw std::invalid_argument(e);
 
     // Per-phase lazy loading: load only the model needed at each stage, free when done.
     // Peak VRAM across all phases: max(T5, DiT, SAME) = DiT at 3.0 GB — fits 4 GB cards.
@@ -1946,8 +1956,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                                                        dist_shift, ds_p1, ds_p2, ds_p3, ds_p4,
                                                        params.legacy_schedule);
     if (!params.sigmas.empty()) {
-        if (params.sigmas.size() != (size_t)steps + 1 || std::fabs(params.sigmas[0] - sigma_max) > 1e-4f)
-            throw std::invalid_argument("sigmas must be steps + 1 values starting at the render's noise level");
+        if (std::fabs(params.sigmas[0] - sigma_max) > 1e-4f)
+            throw std::invalid_argument("sigmas must start at the render's noise level");
         sigmas = params.sigmas;
     }
 
