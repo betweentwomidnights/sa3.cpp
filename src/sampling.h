@@ -168,7 +168,8 @@ inline void rf_dpmpp_step(float* x,
                           size_t n,
                           float t_current,
                           float t_next,
-                          RfDpmppState& state) {
+                          RfDpmppState& state,
+                          const float* x_model = nullptr) {
     if (!x || !velocity) throw std::invalid_argument("null DPM++ buffer");
     if (!std::isfinite(t_current) || !std::isfinite(t_next) ||
         t_current <= 0.0f || t_current > 1.0f || t_next < 0.0f || t_next > 1.0f)
@@ -176,7 +177,7 @@ inline void rf_dpmpp_step(float* x,
     if (t_next == t_current) return;   // nothing to integrate, and a zero step has no log-SNR ratio
 
     std::vector<float> denoised(n);
-    for (size_t i = 0; i < n; ++i) denoised[i] = x[i] - t_current * velocity[i];
+    for (size_t i = 0; i < n; ++i) denoised[i] = (x_model ? x_model : x)[i] - t_current * velocity[i];
 
     if (t_next == 0.0f) {
         std::copy(denoised.begin(), denoised.end(), x);
@@ -204,12 +205,14 @@ inline void rf_dpmpp_step(float* x,
 }
 
 // One rectified-flow update with a resolved sampler. Only ping-pong reads `noise`; only DPM++
-// uses `dpmpp`, which carries over between steps.
+// uses `dpmpp`, which carries over between steps, and `x_model`: the x the velocity was predicted on,
+// when a caller has edited x since (stable_audio_3 takes DPM++'s clean estimate before its callback).
 inline void rf_sampler_step(Sampler sampler, float* x, const float* velocity, const float* noise,
-                            size_t n, float t_current, float t_next, RfDpmppState& dpmpp) {
+                            size_t n, float t_current, float t_next, RfDpmppState& dpmpp,
+                            const float* x_model = nullptr) {
     switch (sampler) {
         case Sampler::Euler: rf_euler_step(x, velocity, n, t_current, t_next); return;
-        case Sampler::Dpmpp: rf_dpmpp_step(x, velocity, n, t_current, t_next, dpmpp); return;
+        case Sampler::Dpmpp: rf_dpmpp_step(x, velocity, n, t_current, t_next, dpmpp, x_model); return;
         case Sampler::PingPong: rf_pingpong_step(x, velocity, noise, n, t_current, t_next); return;
         default: throw std::logic_error(std::string("not a rectified-flow sampler: ") + sampler_name(sampler));
     }

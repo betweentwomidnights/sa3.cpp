@@ -104,7 +104,7 @@ def main():
             worst = max(worst, e)
             print(f"{name:44s} {e:.2e}")
 
-        def replay(label, extra, guides=None, **hp):
+        def replay(label, extra, guides=None, fn=sampling.sample_discrete_euler, **hp):
             steps_v = []
             srv.job({**base, "latent_in": "src.npy", "init_noise_level": 0.8, "hold_depth": depth.tolist(), **extra})
             sig = torch.from_numpy(f32("sigmas.f32"))
@@ -118,24 +118,30 @@ def main():
                 out = sample_flow_euler_multi_latch_guided(model, x0, sig, guides, disable_tqdm=True,
                                                            callback=make_hold_callback(ref, eps, depth), **hp)
             else:
-                out = sampling.sample_discrete_euler(model, x0, sig, disable_tqdm=True,
-                                                     callback=make_hold_callback(ref, eps, depth))
+                out = fn(model, x0, sig, disable_tqdm=True, callback=make_hold_callback(ref, eps, depth))
             for i in (1, len(steps_v) - 1):
                 check(f"{label}: x at step {i}", f32(f"step{i}_x.f32").reshape(-1, IO).T, steps_v[i][0].numpy())
             check(f"{label}: result", np.load(tmp / "o.npy"), out[0].numpy())
 
         replay("hold, Euler", {"sampler": "euler"})
+        replay("hold, DPM++", {"sampler": "dpmpp"}, fn=sampling.sample_flow_dpmpp)
         curve = np.linspace(0.8, 0.0, a.steps + 1) ** 1.3 * 0.8 ** -0.3
         replay("hold, Euler, own schedule", {"sampler": "euler", "sigmas": curve.tolist()})
         check("own schedule: sigmas used", f32("sigmas.f32"), curve.astype(np.float32))
 
         # ping-pong draws new noise each step, so only the held frames are predictable: source + the fixed noise
-        srv.job({**base, "latent_in": "src.npy", "init_noise_level": 0.8, "hold_depth": depth.tolist(), "sampler": "pingpong"})
-        sig, eps = f32("sigmas.f32"), bct(f32("hold_noise.f32"))[0].numpy()
-        for i in (1, a.steps - 1):
-            held = depth < sig[i]
-            check(f"hold, ping-pong: held frames at step {i}", f32(f"step{i}_x.f32").reshape(-1, IO).T[:, held],
-                  ((1 - sig[i]) * z + sig[i] * eps)[:, held])
+        try:
+            srv.job({**base, "latent_in": "src.npy", "init_noise_level": 0.8, "hold_depth": depth.tolist(), "sampler": "pingpong"})
+        except SystemExit as e:                         # a base model refuses it
+            if "ARC-distilled" not in str(e):
+                raise
+            print("hold, ping-pong: skipped, this DiT is not distilled")
+        else:
+            sig, eps = f32("sigmas.f32"), bct(f32("hold_noise.f32"))[0].numpy()
+            for i in (1, a.steps - 1):
+                held = depth < sig[i]
+                check(f"hold, ping-pong: held frames at step {i}", f32(f"step{i}_x.f32").reshape(-1, IO).T[:, held],
+                      ((1 - sig[i]) * z + sig[i] * eps)[:, held])
 
         if a.head:
             from stable_audio_3.models.latch import load_latch_from_checkpoint
