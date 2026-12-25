@@ -20,7 +20,9 @@ inline std::vector<float> resample_planar_linear(const std::vector<float>& input
     if (src_rate <= 0 || dst_rate <= 0) throw std::runtime_error("invalid sample rate for resampling");
     if (src_rate == dst_rate) { out_samples = n_samples; return input; }
 
-    out_samples = std::max(1, (int)std::llround((double)n_samples * (double)dst_rate / (double)src_rate));
+    const double resampled = (double)n_samples * (double)dst_rate / (double)src_rate;
+    if (resampled > (double)std::numeric_limits<int>::max()) throw std::runtime_error("resampled audio is too long");
+    out_samples = std::max(1, (int)std::llround(resampled));
     std::vector<float> out((size_t)out_samples * n_ch);
     const double src_step = (double)src_rate / (double)dst_rate;
     for (int c = 0; c < n_ch; c++) {

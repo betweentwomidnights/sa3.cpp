@@ -1486,6 +1486,8 @@ inline std::vector<float> Pipeline::decode(const std::vector<float>& latent, int
     if (T <= 0 || latent.size() != (size_t)T * sc_.latent) throw std::invalid_argument("decode: latent size does not match its frame count");
     if (opts.chunk_size < 0 || opts.overlap < 0 || (opts.chunk_size > 0 && opts.overlap >= opts.chunk_size))
         throw std::invalid_argument("invalid decode_chunk_size/decode_overlap");
+    const int ds = sc_.patch_size * sc_.output_seg;
+    if (T >= std::numeric_limits<int>::max() / ds) throw std::invalid_argument("decode: latent is too long");
     throw_if_cancelled(opts.should_cancel);
     ae_loras_.clear();
     if (!AE_.ctx) AE_ = load_gguf(paths_.same.c_str(), backend_);
@@ -1493,9 +1495,23 @@ inline std::vector<float> Pipeline::decode(const std::vector<float>& latent, int
     const std::function<void()> release = [this, &opts]() {
         if (!opts.keep_models) { AE_.free(); ae_applied_.clear(); }
     };
-    std::vector<float> audio = decode_frames(latent.data(), T, opts.chunk_size, opts.overlap,
+    // SAME-S decodes an even number of frames: repeat the last one, then drop its samples.
+    const bool odd = sc_.chunk && T % 2 != 0;
+    std::vector<float> even;
+    if (odd) {
+        even.reserve(latent.size() + sc_.latent);
+        even = latent;
+        even.insert(even.end(), latent.end() - sc_.latent, latent.end());
+    }
+    std::vector<float> audio = decode_frames(odd ? even.data() : latent.data(), T + odd, opts.chunk_size, opts.overlap,
                                              {opts.should_cancel, opts.on_progress, release}, ch, n);
     release();
+    if (odd) {
+        const int padded = n;
+        n = T * ds;
+        for (int c = 1; c < ch; ++c) std::copy_n(audio.begin() + (ptrdiff_t)c * padded, n, audio.begin() + (ptrdiff_t)c * n);
+        audio.resize((size_t)ch * n);
+    }
     return audio;
 }
 
@@ -1519,6 +1535,7 @@ inline std::vector<float> Pipeline::encode(const std::vector<float>& planar, int
     const int model_channels = sc_.out_channels / sc_.patch_size;
     const int ds = sc_.patch_size * sc_.output_seg;
     const int step = sc_.chunk ? 2 : 1;                       // SAME-S needs an even frame count
+    if (n > std::numeric_limits<int>::max() - 2 * ds) throw std::invalid_argument("encode: audio is too long");
     T = std::max(1, (n + ds - 1) / ds);
     T = (T + step - 1) / step * step;
     const int stride = T * ds;

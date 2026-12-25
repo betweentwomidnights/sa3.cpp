@@ -1522,12 +1522,21 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
                 codec.keep_models = params.keep_models;
                 codec.on_progress = params.on_progress;
                 int T = 0, ch = 0, n = 0;
+                // The longest render plus its hidden headroom, so any latent this server wrote can be decoded.
+                const double limit = env_double("SA3_MAX_DURATION", 300.0) + 60.0;
+                auto check_length = [limit](double seconds) {
+                    if (!(seconds <= limit))
+                        throw std::runtime_error("the input is " + json_num(seconds) + " s long, over the limit of " + json_num(limit) + " s");
+                };
                 if (dec) {
                     const std::vector<float> z = sa3::npy::read_latent(forge.in_path, g_pipe->latent_channels(), T);
+                    check_length((double)T * k_samples_per_latent_frame / 44100.0);
                     const std::vector<float> audio = g_pipe->decode(z, T, codec, ch, n);
                     sa3::npy::write_planar(forge.audio_path, audio.data(), ch, n);
                 } else {
                     const std::vector<float> audio = sa3::npy::read_planar(forge.in_path, ch, n);
+                    if (forge.sample_rate <= 0) throw std::runtime_error("sample_rate must be positive");
+                    check_length((double)n / forge.sample_rate);
                     const std::vector<float> z = g_pipe->encode(audio, ch, n, forge.sample_rate, codec, T);
                     sa3::npy::write_latent(forge.latent_path, z.data(), T, g_pipe->latent_channels());
                 }

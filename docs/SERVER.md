@@ -201,7 +201,8 @@ Without `--work-dir` these fields and routes answer 400.
 | `POST` | `/encode` | `{audio, latent_out, sample_rate=44100, encode_chunk_size=128, encode_overlap=32, keep_models=false}` |
 
 `/decode` and `/encode` use only the autoencoder, apply no loudness processing, and are polled like a
-render. A file with the wrong shape or a NaN fails the job and writes nothing.
+render. A file with the wrong shape or a NaN fails the job and writes nothing, and so does one longer than
+`SA3_MAX_DURATION` (300 s) plus 60 s of headroom.
 
 ## starting from a latent (`latent_in`)
 
