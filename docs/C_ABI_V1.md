@@ -74,7 +74,7 @@ SA3_REQUEST_V1_SAT_SIZE`, so V1 callers compiled against the earlier header are 
 
 | Field | Zero means |
 | --- | --- |
-| `sampler` | profile sampler (`SA3_SAMPLER_DPMPP_2M_SDE_V1` or `..._3M_SDE_V1`) |
+| `sampler` | profile sampler (`SA3_SAMPLER_DPMPP_2M_SDE_V1` or `..._3M_SDE_V1`); SA3 variants read this field too, see below |
 | `sigma_min`, `sigma_max` | profile sigmas (Keybeds 0.03-500, Foundation-1 0.01-100) |
 | `conditioning_seconds_start` | 0 |
 | `conditioning_seconds_total` | `ceil(duration_seconds)`; a larger value conditions a longer canvas |
@@ -82,6 +82,12 @@ SA3_REQUEST_V1_SAT_SIZE`, so V1 callers compiled against the earlier header are 
 A Foundation keybed chunk of six notes is `duration_seconds = 19.25` with
 `conditioning_seconds_total = 20`. `tools/sa3-lib-sat-smoke.c` renders a two-note chunk and
 cancels mid-sampling through the ABI.
+
+SA3 variants accept `SA3_SAMPLER_EULER_V1`, `SA3_SAMPLER_DPMPP_V1` and `SA3_SAMPLER_PINGPONG_V1` in
+`sampler`. `SA3_SAMPLER_AUTO_V1` is the model's own, ping-pong for the distilled variants. Ping-pong
+on a DiT that is not ARC-distilled fails the call. The two
+SDE values belong to SAT variants and mean AUTO here. Libraries before 0.2.10 ignore the field for
+SA3 variants.
 
 ## Adapter and model behavior
 

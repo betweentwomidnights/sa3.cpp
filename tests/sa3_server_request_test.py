@@ -94,6 +94,9 @@ def main():
                     ({"inpaint_padding_sec": 61}, "[0, 60]"),
                     ({"inpaint_padding_sec": "nan"}, "finite number"),
                     ({"seed": 1.5}, "integer"),
+                    ({"sampler": "eular"}, "sampler must be"),
+                    ({"sampler": "dpmpp-3m-sde"}, "sampler must be"),
+                    ({"sampler": 1}, "sampler must be"),
                     # automation lanes: rejected before queueing, never a silent take
                     ({"lora_lanes": [{"envelope": [[0, 1e100]]}]}, "finite number"),
                     ({"lora_lanes": [{"envelope": [[1e100, 1]]}]}, "finite number"),

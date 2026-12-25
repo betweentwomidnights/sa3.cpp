@@ -14,8 +14,8 @@
 
 namespace sa3::sat {
 
-const char* sampler_name(Sampler sampler);
-Sampler parse_sampler(const std::string& name);
+using sampling::parse_sampler;
+using sampling::sampler_name;
 
 struct PipelinePaths {
     std::string dit;

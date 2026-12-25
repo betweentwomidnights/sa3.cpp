@@ -3,6 +3,8 @@
 // structs: it uses Oobleck, T5-base, and the older ContinuousTransformer DiT.
 #pragma once
 
+#include "sampling.h"
+
 #include <array>
 #include <cstdint>
 #include <numeric>
@@ -16,14 +18,7 @@ enum class DiffusionObjective {
     VPrediction,
 };
 
-enum class Sampler {
-    Auto,
-    Euler,
-    Dpmpp,
-    PingPong,
-    Dpmpp2mSde,
-    Dpmpp3mSde,
-};
+using sampling::Sampler;
 
 struct OobleckSpec {
     int audio_channels = 2;
