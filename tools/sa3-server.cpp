@@ -18,6 +18,8 @@
 // The Pipeline carries the reusable primitives (incl. GenParams::on_progress); a synchronous or SSE
 // transport is left to real apps — this server only demonstrates the poll_status pattern.
 #include "sa3_pipeline.h"
+#include "npy.h"
+#include "work_dir.h"
 #include "env.h"
 #include "wav.h"
 #include "embedded_web.h"
@@ -116,6 +118,8 @@ std::string g_adapters_dir;
 // name one. The default is torch-cuda at the grid cap of the DGX Spark serving gary4juce's remote
 // SA3, so gary4juce's remote/local switch gives the same clip for the same seed; point the cap at
 // another PyTorch service's GPU to match that one, or pass mt19937 for sa3.cpp's older noise.
+std::string g_work_dir;        // --work-dir: latents and float audio pass through here by name (work_dir.h)
+std::string g_dit_override;    // --dit: a DiT file in place of the variant's own, e.g. medium-base
 std::string g_rng = "torch-cuda";
 uint32_t g_rng_cuda_blocks = sa3::kDefaultRngCudaBlocks;
 std::string g_prompts_dir;
@@ -136,12 +140,58 @@ struct Job {
     float conditioning_seconds_total = 0.0f;
     int conditioning_latent_frames = 0;
     std::string sampler;
+    std::string audio_file, latent_file;  // names in the work folder, in place of audio_b64
     std::string error;
     uint64_t seed = 0;
     double   created = 0.0;
     double   finished = 0.0;
 };
 std::mutex jobs_mtx;
+
+// What a job reads and writes in the work folder. Render is a normal generation that may also write files.
+struct ForgeJob {
+    enum Kind { Render, Decode, Encode } kind = Render;
+    std::filesystem::path in_path, latent_path, audio_path;
+    std::string latent_name, audio_name;
+    int sample_rate = 44100;            // of the audio given to /encode
+};
+
+// Optional file name under `key`. False, with `err`, when it is there but not a usable name.
+bool work_name(yyjson_val* root, const char* key, std::filesystem::path& path, std::string& name, std::string& err) {
+    yyjson_val* v = yyjson_obj_get(root, key);
+    if (!v || yyjson_is_null(v)) return true;
+    if (!yyjson_is_str(v)) { err = std::string(key) + " must be a file name"; return false; }
+    name = std::string(yyjson_get_str(v), yyjson_get_len(v));
+    if (!sa3::work_file(g_work_dir, name, path, err)) { err = std::string(key) + ": " + err; return false; }
+    return true;
+}
+
+// latent_in, latent_out and audio_out of a render, with the parsed fields that depend on them.
+bool parse_work_files(yyjson_val* root, const sa3::GenParams& params, ForgeJob& forge, std::string& err) {
+    std::string in_name;
+    if (!work_name(root, "latent_out", forge.latent_path, forge.latent_name, err) ||
+        !work_name(root, "audio_out", forge.audio_path, forge.audio_name, err) ||
+        !work_name(root, "latent_in", forge.in_path, in_name, err)) return false;
+    const bool from_latent = !in_name.empty();
+    std::error_code ec;
+    if (!forge.latent_name.empty() && sa3::same_work_file(forge.latent_name, forge.audio_name))
+        err = "latent_out and audio_out must be different files";
+    else if (from_latent && (sa3::same_work_file(in_name, forge.latent_name) || sa3::same_work_file(in_name, forge.audio_name)))
+        err = "the output would overwrite latent_in";
+    else if (from_latent && !std::filesystem::is_regular_file(forge.in_path, ec))
+        err = "no such file: " + in_name;
+    else if (from_latent && !params.init_audio.empty())
+        err = "latent_in and init_path are two starting points; give one";
+    else if (!from_latent && (!params.regenerate.empty() || !params.hold_depth.empty()))
+        err = "regenerate and hold_depth need latent_in";
+    else if (!params.regenerate.empty() && !params.hold_depth.empty())
+        err = "regenerate and hold_depth cannot be combined";
+    else if (!params.decode && forge.latent_name.empty())
+        err = "decode: false needs latent_out, there would be no result";
+    else if (!params.decode && !forge.audio_name.empty())
+        err = "decode: false makes no audio, so there can be no audio_out";
+    return err.empty();
+}
 std::unordered_map<std::string, Job> jobs;
 
 struct ModelDownloadJob {
@@ -1030,7 +1080,7 @@ bool ensure_loaded(std::string& err) {
     bool success = false;
     try {
         sa3::ModelPaths mp;
-        if (sa3::ModelPaths::resolve(g_models_dir, g_variant, g_encoding, g_t5_encoding, g_ae_encoding, mp, err)) {
+        if (sa3::ModelPaths::resolve(g_models_dir, g_variant, g_encoding, g_t5_encoding, g_ae_encoding, mp, err, g_dit_override)) {
             g_pipe = std::make_unique<sa3::Pipeline>();
             g_pipe->load(mp, g_cpu_threads);
             success = true;
@@ -1180,6 +1230,36 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
     params.inpaint_start    = (float)D("inpaint_start", -1.0);
     params.inpaint_end      = (float)D("inpaint_end", -1.0);
     params.duration_padding_sec = (float)D("duration_padding_sec", 6.0);
+    // A latent as the starting point ("latent_in" itself is read with the other work files).
+    if (yyjson_val* dv = yyjson_obj_get(root, "decode")) {
+        if (!yyjson_is_bool(dv)) { perr = "decode must be true or false"; return false; }
+        params.decode = yyjson_is_true(dv);
+    }
+    if (yyjson_val* rv = yyjson_obj_get(root, "regenerate"); rv && !yyjson_is_null(rv)) {
+        size_t i, n; yyjson_val* it;
+        bool ok = yyjson_is_arr(rv) && yyjson_arr_size(rv) >= 1 && yyjson_arr_size(rv) <= 256;
+        if (ok) yyjson_arr_foreach(rv, i, n, it) {
+            yyjson_val* a = yyjson_arr_get(it, 0); yyjson_val* b = yyjson_arr_get(it, 1);
+            ok = ok && yyjson_is_arr(it) && yyjson_arr_size(it) == 2 && yyjson_is_uint(a) && yyjson_is_uint(b)
+                && yyjson_get_uint(a) < yyjson_get_uint(b) && yyjson_get_uint(b) <= (1u << 20);
+            if (ok) params.regenerate.push_back({(int)yyjson_get_uint(a), (int)yyjson_get_uint(b)});
+        }
+        if (!ok) { perr = "regenerate must be 1 to 256 pairs [from, to) of latent frames, from < to"; return false; }
+    }
+    auto numbers = [&](const char* key, std::vector<float>& out) {
+        yyjson_val* v = yyjson_obj_get(root, key);
+        if (!v || yyjson_is_null(v)) return true;
+        size_t i, n; yyjson_val* it;
+        bool ok = yyjson_is_arr(v) && yyjson_arr_size(v) >= 1 && yyjson_arr_size(v) <= 65536;
+        if (ok) yyjson_arr_foreach(v, i, n, it) {
+            ok = ok && yyjson_is_num(it) && yyjson_get_num(it) >= 0.0 && yyjson_get_num(it) <= 1.0;
+            if (ok) out.push_back((float)yyjson_get_num(it));
+        }
+        if (!ok) perr = std::string(key) + " must be an array of 1 to 65536 numbers from 0 to 1";
+        return ok;
+    };
+    if (!numbers("hold_depth", params.hold_depth) || !numbers("sigmas", params.sigmas)) return false;
+    if (perr = sa3::sigmas_error(params); !perr.empty()) return false;
     params.target_n_samp    = I("target_samples", init_path.empty() ? duration_target_samples : 0);
     // clamp to the requested canvas (frames*4096 samples); an unvalidated JSON int would
     // otherwise drive a huge truncation-buffer alloc in Pipeline::generate. 0 = auto.
@@ -1394,7 +1474,7 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
     return true;
 }
 
-std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std::string& error) {
+std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std::string& error, ForgeJob forge = {}) {
     {
         std::lock_guard<std::mutex> lk(g_lifecycle_mtx);
         if (g_lifecycle.changing) {
@@ -1423,7 +1503,7 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
             params.encode_chunk_size, params.encode_overlap, params.decode_chunk_size, params.decode_overlap,
             peak_norm_log.c_str(), limiter_log.c_str());
     fflush(stderr);
-    auto run_generation = [sid, seed_resolved, params = std::move(params)]() mutable {
+    auto run_generation = [sid, seed_resolved, params = std::move(params), forge = std::move(forge)]() mutable {
         // Declared before g_mtx's lock: admission releases after the graph lock.
         GenerationReservation reservation;
         params.on_progress = [sid](const sa3::Progress& p) {
@@ -1457,11 +1537,60 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
         fprintf(stderr, "[sa3-server] job %s model ready\n", sid.c_str());
         fflush(stderr);
         try {
+            if (forge.kind != ForgeJob::Render) {      // the autoencoder alone
+                sa3::CodecOpts codec;
+                const bool dec = forge.kind == ForgeJob::Decode;
+                codec.chunk_size = dec ? params.decode_chunk_size : params.encode_chunk_size;
+                codec.overlap    = dec ? params.decode_overlap    : params.encode_overlap;
+                codec.keep_models = params.keep_models;
+                codec.on_progress = params.on_progress;
+                int T = 0, ch = 0, n = 0;
+                // The longest render plus its hidden headroom, so any latent this server wrote can be decoded.
+                const double limit = env_double("SA3_MAX_DURATION", 300.0) + 60.0;
+                auto check_length = [limit](double seconds) {
+                    if (!(seconds <= limit))
+                        throw std::runtime_error("the input is " + json_num(seconds) + " s long, over the limit of " + json_num(limit) + " s");
+                };
+                if (dec) {
+                    const std::vector<float> z = sa3::npy::read_latent(forge.in_path, g_pipe->latent_channels(), T);
+                    check_length((double)T * k_samples_per_latent_frame / 44100.0);
+                    const std::vector<float> audio = g_pipe->decode(z, T, codec, ch, n);
+                    sa3::npy::write_planar(forge.audio_path, audio.data(), ch, n);
+                } else {
+                    const std::vector<float> audio = sa3::npy::read_planar(forge.in_path, ch, n);
+                    if (forge.sample_rate <= 0) throw std::runtime_error("sample_rate must be positive");
+                    check_length((double)n / forge.sample_rate);
+                    const std::vector<float> z = g_pipe->encode(audio, ch, n, forge.sample_rate, codec, T);
+                    sa3::npy::write_latent(forge.latent_path, z.data(), T, g_pipe->latent_channels());
+                }
+                std::lock_guard<std::mutex> jl(jobs_mtx);
+                if (auto it = jobs.find(sid); it != jobs.end()) {
+                    it->second.audio_file = forge.audio_name;
+                    it->second.latent_file = forge.latent_name;
+                    it->second.status = "completed"; it->second.progress = 100;
+                    it->second.finished = sa3::wall_time_s();
+                }
+                return;
+            }
+            if (!forge.in_path.empty()) {
+                int T = 0;
+                params.latent_in = sa3::npy::read_latent(forge.in_path, g_pipe->latent_channels(), T);
+            }
             sa3::GenResult r = g_pipe->generate(params);
-            std::string b64 = b64_encode(sa3::wav_planar_bytes(r.samples.data(), r.n_samp, r.n_ch, r.sample_rate));
+            if (!forge.latent_path.empty())
+                sa3::npy::write_latent(forge.latent_path, r.latent.data(), r.latent_sample_size, r.latent_channels);
+            std::string b64;
+            if (!params.decode)
+                ;
+            else if (forge.audio_path.empty())
+                b64 = b64_encode(sa3::wav_planar_bytes(r.samples.data(), r.n_samp, r.n_ch, r.sample_rate));
+            else
+                sa3::npy::write_planar(forge.audio_path, r.samples.data(), r.n_ch, r.n_samp);
             std::lock_guard<std::mutex> jl(jobs_mtx);
             if (auto it = jobs.find(sid); it != jobs.end()) {
                 it->second.audio_b64 = std::move(b64);
+                it->second.audio_file = forge.audio_name;
+                it->second.latent_file = forge.latent_name;
                 it->second.loudness_json = loudness_meta_json(r.loudness);
                 it->second.prefix_latent_tokens = r.prefix_latent_tokens;
                 it->second.latent_sample_size = r.latent_sample_size;
@@ -1548,6 +1677,8 @@ int main(int argc, char** argv) {
         else if (a == "--ae-encoding")  g_ae_encoding = next("");
         else if (a == "--models-dir")   g_models_dir = next("models");
         else if (a == "--adapters-dir") g_adapters_dir = next("");
+        else if (a == "--work-dir")     g_work_dir = next("");
+        else if (a == "--dit")          g_dit_override = next("");
         else if (a == "--prompts-dir")  g_prompts_dir = next("prompts");
         else if (a == "--source-loras-dir") g_source_loras_dir = next("loras");
         else if (a == "--web-dir")      g_web_dir = next("");
@@ -1797,6 +1928,9 @@ int main(int argc, char** argv) {
         yyjson_doc_free(doc);
         if (!valid_model_variant(variant) || !valid_model_encoding(encoding)) {
             res.status = 400; res.set_content(json_err("unknown model variant or DiT tier"), "application/json"); return;
+        }
+        if (!g_dit_override.empty()) {      // it would be loaded in place of the chosen model's own
+            res.status = 409; res.set_content(json_err("the server was started with --dit, which fixes the model"), "application/json"); return;
         }
         std::string t5_encoding, ae_encoding;
         { std::lock_guard<std::mutex> lk(g_selection_mtx); t5_encoding = g_t5_encoding; ae_encoding = g_ae_encoding; }
@@ -2148,12 +2282,61 @@ int main(int argc, char** argv) {
             yyjson_doc_free(doc);
             res.status = 400; res.set_content(json_err(perr), "application/json"); return;
         }
+        ForgeJob forge;
+        const bool names_ok = parse_work_files(root, params, forge, perr);
         yyjson_doc_free(doc);
+        if (!names_ok) { res.status = 400; res.set_content(json_err(perr), "application/json"); return; }
 
-        const std::string sid = queue_generation(std::move(params), seed_resolved, perr);
+        const std::string sid = queue_generation(std::move(params), seed_resolved, perr, std::move(forge));
         if (sid.empty()) { res.status = 409; res.set_content(json_err(perr), "application/json"); return; }
         res.set_content("{\"success\":true,\"session_id\":\"" + sid + "\",\"seed\":" + std::to_string(seed_resolved) + "}", "application/json");
     });
+
+    // POST /decode {latent, audio_out} and /encode {audio, latent_out, sample_rate}: the autoencoder alone,
+    // files in the work folder. Queued and polled like a render.
+    auto codec_route = [](ForgeJob::Kind kind) {
+        return [kind](const httplib::Request& req, httplib::Response& res) {
+            const bool dec = kind == ForgeJob::Decode;
+            auto fail = [&res](int status, const std::string& why) { res.status = status; res.set_content(json_err(why), "application/json"); };
+            std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+                yyjson_read(req.body.c_str(), req.body.size(), 0), &yyjson_doc_free);
+            yyjson_val* root = doc ? yyjson_doc_get_root(doc.get()) : nullptr;
+            if (!root || !yyjson_is_obj(root)) return fail(400, "JSON object required");
+
+            ForgeJob forge;
+            forge.kind = kind;
+            std::string in_name, err;
+            const bool names_ok = work_name(root, dec ? "latent" : "audio", forge.in_path, in_name, err) &&
+                (dec ? work_name(root, "audio_out", forge.audio_path, forge.audio_name, err)
+                     : work_name(root, "latent_out", forge.latent_path, forge.latent_name, err));
+            if (!names_ok) return fail(400, err);
+            if (g_work_dir.empty()) return fail(400, "latent files need the server to be started with --work-dir");
+            if (in_name.empty() || (dec ? forge.audio_name : forge.latent_name).empty())
+                return fail(400, dec ? "latent and audio_out are required" : "audio and latent_out are required");
+            if (sa3::same_work_file(in_name, dec ? forge.audio_name : forge.latent_name))
+                return fail(400, "the output would overwrite the input");
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(forge.in_path, ec)) return fail(400, "no such file: " + in_name);
+
+            auto I = [root](const char* k, int d) { yyjson_val* v = yyjson_obj_get(root, k); return v && yyjson_is_int(v) ? (int)yyjson_get_int(v) : d; };
+            sa3::GenParams params;
+            params.steps = 1;
+            params.frames = 0;
+            params.decode_chunk_size = I("decode_chunk_size", 128);
+            params.decode_overlap    = I("decode_overlap", 32);
+            params.encode_chunk_size = I("encode_chunk_size", 128);
+            params.encode_overlap    = I("encode_overlap", 32);
+            yyjson_val* keep = yyjson_obj_get(root, "keep_models");
+            params.keep_models = keep && yyjson_is_true(keep);
+            forge.sample_rate = I("sample_rate", 44100);
+
+            const std::string sid = queue_generation(std::move(params), 0, err, std::move(forge));
+            if (sid.empty()) return fail(409, err);
+            res.set_content("{\"success\":true,\"session_id\":\"" + sid + "\"}", "application/json");
+        };
+    };
+    svr.Post("/decode", codec_route(ForgeJob::Decode));
+    svr.Post("/encode", codec_route(ForgeJob::Encode));
 
     // POST /generate/loop: Gary-compatible loop mode. The model gets a short padded generation canvas,
     // then the result is trimmed to the exact requested bar length.
@@ -2172,6 +2355,12 @@ int main(int argc, char** argv) {
         uint64_t seed_resolved = 0;
         std::string perr;
         if (!parse_generate_request(root, adir, params, seed_resolved, perr)) {
+            yyjson_doc_free(doc);
+            res.status = 400; res.set_content(json_err(perr), "application/json"); return;
+        }
+
+        ForgeJob forge;
+        if (!parse_work_files(root, params, forge, perr)) {
             yyjson_doc_free(doc);
             res.status = 400; res.set_content(json_err(perr), "application/json"); return;
         }
@@ -2215,7 +2404,7 @@ int main(int argc, char** argv) {
         params.target_n_samp = target_samples;
         params.duration_padding_sec = 0.0f;
 
-        const std::string sid = queue_generation(std::move(params), seed_resolved, perr);
+        const std::string sid = queue_generation(std::move(params), seed_resolved, perr, std::move(forge));
         if (sid.empty()) { res.status = 409; res.set_content(json_err(perr), "application/json"); return; }
         std::string body = "{\"success\":true,\"session_id\":\"" + sid + "\",\"seed\":" + std::to_string(seed_resolved);
         body += ",\"bpm\":" + json_num(bpm);
@@ -2239,7 +2428,7 @@ int main(int argc, char** argv) {
         int conditioning_latent_frames = 0;
         std::string sampler;
         uint64_t seed = 0;
-        std::string audio_b64;
+        std::string audio_b64, audio_file, latent_file;
         std::string loudness_json;
         std::string splice_json;
         std::string error;
@@ -2260,6 +2449,8 @@ int main(int argc, char** argv) {
             total_steps = j.total_steps;
             seed = j.seed;
             error = j.error;
+            audio_file = j.audio_file;
+            latent_file = j.latent_file;
             loudness_json = j.loudness_json;
             splice_json = j.splice_json;
             prefix_latent_tokens = j.prefix_latent_tokens;
@@ -2293,8 +2484,13 @@ int main(int argc, char** argv) {
         body += "\"total_steps\":" + std::to_string(total_steps) + ",";
         body += "\"status\":\"" + status + "\",";
         body += "\"queue_status\":" + qs;
+        if (status == "completed" && !audio_file.empty())
+            body += ",\"audio_file\":\"" + json_escape(audio_file) + "\"";
+        if (status == "completed" && !latent_file.empty())
+            body += ",\"latent_file\":\"" + json_escape(latent_file) + "\"";
         if (status == "completed")
-            body += ",\"audio_data\":\"" + audio_b64 + "\",\"meta\":{\"seed\":" + std::to_string(seed) +
+            body += (audio_file.empty() && !audio_b64.empty() ? ",\"audio_data\":\"" + audio_b64 + "\"" : std::string()) +
+                    ",\"meta\":{\"seed\":" + std::to_string(seed) +
                     ",\"loudness\":" + (loudness_json.empty() ? "{}" : loudness_json) +
                     ",\"splice\":" + (splice_json.empty() ? "{}" : splice_json) +
                     ",\"prefix_latent_tokens\":" + std::to_string(prefix_latent_tokens) +

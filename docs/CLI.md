@@ -95,6 +95,27 @@ and [training guide](TRAINING.md) for importing and creating adapters. The
 [automation lanes API](SERVER.md#lora-automation-lanes-lora_lanes-lora_envelope)
 documents time-varying strengths, lane prompts, and the CLI envelope flags.
 
+## Latents
+
+`--latent-out FILE.npy` saves the sampled latent (256 x frames, one frame is 4096 samples) and
+`--audio-out FILE.npy` the audio as float. `--no-decode` stops at the latent. To run the autoencoder alone:
+
+```bash
+sa3-generate --model medium --decode z.npy --audio-out audio.npy
+sa3-generate --model medium --encode audio.npy --latent-out z.npy
+```
+
+`--encode` takes float audio at 44.1 kHz. `--latent-in` starts a render from a latent, with the length still set
+by `--duration`:
+
+```bash
+sa3-generate --model medium --duration 30 --latent-in z.npy --init-noise-level 0.5 --prompt "warm piano" --out out.wav
+sa3-generate --model medium --duration 30 --latent-in z.npy --regenerate 80:160 --prompt "warm piano" --out out.wav
+```
+
+`--regenerate`, `--hold-depth` and `--sigmas` work as the server's
+[`regenerate`, `hold_depth` and `sigmas`](SERVER.md#starting-from-a-latent-latent_in).
+
 ## Transform and continue
 
 Transform an existing WAV, keeping its length:

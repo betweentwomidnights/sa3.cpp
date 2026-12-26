@@ -120,6 +120,16 @@ int main() {
         catch (const std::invalid_argument&) { rejected = true; }
         expect(rejected, "non-finite prefix timesteps are rejected");
     }
+    {   // Re-noising from 0.8: the shifted schedule rises on its first step, and stable_audio_3 follows it.
+        float x[2] = {1.0f, -2.0f};
+        const float v[2] = {0.5f, 1.0f};
+        sa3::sampling::rf_euler_step(x, v, 2, 0.8f, 0.9f);
+        expect(std::fabs(x[0] - 1.05f) < 1e-6f && std::fabs(x[1] + 1.9f) < 1e-6f, "Euler follows a rising first step");
+        int refused = 0;
+        for (float bad : {-0.1f, 1.1f, NAN})
+            try { sa3::sampling::rf_euler_step(x, v, 2, 0.8f, bad); } catch (const std::invalid_argument&) { refused++; }
+        expect(refused == 3, "Euler refuses timesteps outside 0..1");
+    }
 
     // Init encode for inpaint: a continuation of a 4 s source by 30 s (+6 s ending) is a 431-frame
     // canvas whose window runs to the end. The encode must cover the kept frames and stop well

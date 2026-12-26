@@ -8,6 +8,7 @@
 #include "same_ae.h"
 #include "lora.h"
 #include "sa3_pipeline.h"
+#include "npy.h"
 #include "env.h"
 #include "rng.h"
 #include "wav.h"
@@ -65,6 +66,14 @@ int main(int argc, char** argv) {
     const char* adapters_dir = (env_ad && *env_ad) ? env_ad : nullptr; // --adapters-dir / SA3_ADAPTERS_DIR (else = models_dir)
     std::string prompt = "Upbeat funk groove with slap bass, bright horns, tight drums";
     const char* wav_p = "song.wav";
+    const char* latent_out_p = nullptr;   // --latent-out: the sampled latent as .npy (256, frames)
+    const char* audio_out_p = nullptr;    // --audio-out: the audio as float .npy (2, samples)
+    const char* latent_in_p = nullptr;    // --latent-in: a latent .npy to start from
+    std::vector<std::pair<int, int>> regenerate;   // --regenerate FROM:TO (latent frames)
+    std::vector<float> hold_depth, sigmas;         // --hold-depth, --sigmas
+    bool decode = true;                   // --no-decode: stop at the latent
+    const char* decode_p = nullptr;       // --decode: a latent .npy to turn into audio (no generation)
+    const char* encode_p = nullptr;       // --encode: a float audio .npy (channels, samples) at 44.1 kHz to turn into a latent
     std::vector<std::pair<float,float>> lora_envelope;   // --lora-envelope: strength automation
     std::string lora_envelope_mode = "velocity";         // --lora-envelope-mode velocity|layer
     std::vector<sa3::GenParams::LoraLane> lanes;          // --lane ... (see usage)
@@ -112,6 +121,37 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rng")    && i+1 < argc) rng = argv[++i];
         else if (!strcmp(argv[i], "--rng-cuda-blocks") && i+1 < argc) rng_cuda_blocks = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out")    && i+1 < argc) wav_p = argv[++i];
+        else if (!strcmp(argv[i], "--latent-out") && i+1 < argc) latent_out_p = argv[++i];
+        else if (!strcmp(argv[i], "--audio-out")  && i+1 < argc) audio_out_p = argv[++i];
+        else if (!strcmp(argv[i], "--latent-in")  && i+1 < argc) latent_in_p = argv[++i];
+        else if (!strcmp(argv[i], "--no-decode")) decode = false;
+        else if (!strcmp(argv[i], "--regenerate") && i+1 < argc) {
+            int from = 0, to = 0, used = 0;
+            const char* v = argv[++i];
+            if (sscanf(v, "%d:%d%n", &from, &to, &used) != 2 || v[used] || from < 0 || to <= from) {
+                fprintf(stderr, "--regenerate expects FROM:TO in latent frames, 0 <= FROM < TO\n");
+                return 1;
+            }
+            regenerate.push_back({from, to});
+        }
+        else if ((!strcmp(argv[i], "--hold-depth") || !strcmp(argv[i], "--sigmas")) && i+1 < argc) {
+            const char* flag = argv[i];
+            std::vector<float>& out = !strcmp(flag, "--sigmas") ? sigmas : hold_depth;
+            out.clear();
+            for (const char* p = argv[++i];; ++p) {
+                char* end = nullptr;
+                const float v = strtof(p, &end);
+                if (end == p || (*end && *end != ',') || !(v >= 0.0f && v <= 1.0f)) {
+                    fprintf(stderr, "%s expects comma-separated numbers from 0 to 1\n", flag);
+                    return 1;
+                }
+                out.push_back(v);
+                p = end;
+                if (!*p) break;
+            }
+        }
+        else if (!strcmp(argv[i], "--decode")     && i+1 < argc) decode_p = argv[++i];
+        else if (!strcmp(argv[i], "--encode")     && i+1 < argc) encode_p = argv[++i];
         else if (!strcmp(argv[i], "--init")   && i+1 < argc) init_p = argv[++i];
         else if (!strcmp(argv[i], "--init-noise-level") && i+1 < argc) init_noise_level = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--legacy-schedule")) legacy_schedule = true;
@@ -323,6 +363,9 @@ int main(int argc, char** argv) {
                         "                     [--dist-shift LogSNR|Flux|Full|None [--dist-shift-params p1,p2,p3,p4]] [--legacy-schedule] [--duration-padding SEC]\n"
                         "                     [--sampler auto|pingpong|euler|dpmpp  default auto: pingpong, or euler on a base model]\n"
                         "                     [--cfg-scale S [--negative-prompt \"...\"] [--cfg-rescale R] [--cfg-interval min,max] [--apg-scale A] [--cfg-norm-threshold T]] [--out song.wav]\n"
+                        "                     latents (.npy): [--latent-out F] [--audio-out F] [--no-decode] [--sigmas S0,S1,...,0]\n"
+                        "                     [--latent-in F [--init-noise-level L] [--regenerate FROM:TO]... | [--hold-depth D0,D1,...]]\n"
+                        "                     autoencoder alone: --decode LATENT --audio-out F | --encode AUDIO --latent-out F\n"
                         "                     continuation splice (with --init + --inpaint-start): [--no-splice] [--mask-overlap SEC] [--splice-xfade SEC] [--no-splice-gain-match]\n");
         return 1;
     }
@@ -401,6 +444,10 @@ int main(int argc, char** argv) {
     params.splice            = splice;
     params.dist_shift        = dist_shift;
     params.legacy_schedule   = legacy_schedule;
+    params.regenerate        = std::move(regenerate);
+    params.hold_depth        = std::move(hold_depth);
+    params.sigmas            = std::move(sigmas);
+    params.decode            = decode;
     params.sampler           = sampler;
     params.ds_p1 = ds_p1; params.ds_p2 = ds_p2; params.ds_p3 = ds_p3; params.ds_p4 = ds_p4;
     params.duration_padding_sec = duration_padding_sec;
@@ -426,13 +473,48 @@ int main(int argc, char** argv) {
     try {
         sa3::Pipeline pipe;
         pipe.load(paths, cpu_threads);
+        if (decode_p || encode_p) {     // the autoencoder alone
+            sa3::CodecOpts codec;
+            codec.chunk_size = decode_p ? decode_chunk_size : encode_chunk_size;
+            codec.overlap    = decode_p ? decode_overlap    : encode_overlap;
+            if (decode_p) {
+                if (!audio_out_p) throw std::invalid_argument("--decode needs --audio-out");
+                int T = 0, ch = 0, n = 0;
+                const std::vector<float> z = sa3::npy::read_latent(std::filesystem::u8path(decode_p), pipe.latent_channels(), T);
+                const std::vector<float> audio = pipe.decode(z, T, codec, ch, n);
+                sa3::npy::write_planar(std::filesystem::u8path(audio_out_p), audio.data(), ch, n);
+                printf("decoded %d latent frames -> %s\n", T, audio_out_p);
+            } else {
+                if (!latent_out_p) throw std::invalid_argument("--encode needs --latent-out");
+                int ch = 0, n = 0, T = 0;
+                const std::vector<float> audio = sa3::npy::read_planar(std::filesystem::u8path(encode_p), ch, n);
+                const std::vector<float> z = pipe.encode(audio, ch, n, 44100, codec, T);
+                sa3::npy::write_latent(std::filesystem::u8path(latent_out_p), z.data(), T, pipe.latent_channels());
+                printf("encoded %d samples -> %s (%d frames)\n", n, latent_out_p, T);
+            }
+            return 0;
+        }
+        if (!decode && !latent_out_p) throw std::invalid_argument("--no-decode needs --latent-out");
+        if (!decode && audio_out_p) throw std::invalid_argument("--no-decode makes no audio, so there can be no --audio-out");
+        if (latent_in_p) {
+            int T = 0;
+            params.latent_in = sa3::npy::read_latent(std::filesystem::u8path(latent_in_p), pipe.latent_channels(), T);
+        }
         sa3::GenResult r = pipe.generate(params);
         double tp = sa3::wall_time_s();
-        sa3::write_wav_planar(wav_p, r.samples.data(), r.n_samp, r.n_ch, r.sample_rate);
+        if (decode) sa3::write_wav_planar(wav_p, r.samples.data(), r.n_samp, r.n_ch, r.sample_rate);
+        if (latent_out_p)
+            sa3::npy::write_latent(std::filesystem::u8path(latent_out_p), r.latent.data(), r.latent_sample_size, r.latent_channels);
+        if (audio_out_p)
+            sa3::npy::write_planar(std::filesystem::u8path(audio_out_p), r.samples.data(), r.n_ch, r.n_samp);
         sa3::profile_log(prof, "write_wav", sa3::wall_time_s() - tp);
         const double elapsed = sa3::wall_time_s() - t_total0;
-        printf("wrote %s  (audio %.2fs, elapsed %.2fs, seed %llu)\n",
-               wav_p, (float)r.n_samp / r.sample_rate, elapsed, (unsigned long long)seed_resolved);
+        if (decode)
+            printf("wrote %s  (audio %.2fs, elapsed %.2fs, seed %llu)\n",
+                   wav_p, (float)r.n_samp / r.sample_rate, elapsed, (unsigned long long)seed_resolved);
+        else
+            printf("wrote %s  (%d latent frames, elapsed %.2fs, seed %llu)\n",
+                   latent_out_p, r.latent_sample_size, elapsed, (unsigned long long)seed_resolved);
     } catch (const std::exception& e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

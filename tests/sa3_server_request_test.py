@@ -40,7 +40,7 @@ def main():
         env["SA3_CONTINUE_SPLICE_XFADE"] = "0.03"
         process = subprocess.Popen(
             [executable, "--models-dir", str(Path(directory) / "missing-models"),
-             "--port", str(port)], cwd=directory, env=env,
+             "--port", str(port), "--work-dir", directory], cwd=directory, env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
@@ -97,6 +97,14 @@ def main():
                     ({"sampler": "eular"}, "sampler must be"),
                     ({"sampler": "dpmpp-3m-sde"}, "sampler must be"),
                     ({"sampler": 1}, "sampler must be"),
+                    # work files: the same rules on both routes
+                    ({"latent_out": "../x.npy"}, "file names"),
+                    ({"latent_in": "missing.npy"}, "no such file"),
+                    ({"latent_in": "adapter.gguf", "latent_out": "ADAPTER.gguf"}, "overwrite"),
+                    ({"decode": False}, "needs latent_out"),
+                    ({"decode": False, "latent_out": "z.npy", "audio_out": "a.npy"}, "no audio_out"),
+                    ({"regenerate": [[0, 4]]}, "need latent_in"),
+                    ({"latent_in": "adapter.gguf", "regenerate": [[0, 4]], "hold_depth": [0.5]}, "cannot be combined"),
                     # automation lanes: rejected before queueing, never a silent take
                     ({"lora_lanes": [{"envelope": [[0, 1e100]]}]}, "finite number"),
                     ({"lora_lanes": [{"envelope": [[1e100, 1]]}]}, "finite number"),
@@ -131,6 +139,11 @@ def main():
                 ]:
                     status, body = request(port, path, payload)
                     assert status == 400 and message in body["error"], (path, status, body)
+
+            for path, payload in (("/decode", {"latent": "adapter.gguf", "audio_out": "Adapter.gguf"}),
+                                  ("/encode", {"audio": "adapter.gguf", "latent_out": "adapter.GGUF"})):
+                status, body = request(port, path, payload)
+                assert status == 400 and "overwrite" in body["error"], (path, status, body)
 
             for overrides in ({"seed": 4294967295}, {"splice_source": False, "splice_gain_match": False,
                                     "mask_overlap": 0, "splice_xfade": 0.05}):
