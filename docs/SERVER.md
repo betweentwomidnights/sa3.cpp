@@ -224,8 +224,8 @@ Fields that contradict each other are refused. So is an output with the name of 
 ## padding mask (`padding_mask`)
 
 `padding_mask: true` leaves the padded frames at the end of the canvas out of attention and guidance, as
-stable_audio_3's `generate()` does; the default is false. Its LatCH-guided path has no such mask, so send false
-with `latch` to match it.
+stable_audio_3's `generate()` does when `flash_attn` is installed; the default is false. Audio past the masked
+point is silent, which only matters if you ask for more output than the conditioned length plus its headroom.
 
 ## choosing the DiT (`--dit`)
 

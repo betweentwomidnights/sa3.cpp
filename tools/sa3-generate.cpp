@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
     bool legacy_schedule = false;
     sa3::sampling::Sampler sampler = sa3::sampling::Sampler::Auto;   // --sampler
     float ds_p1 = 2000.0f, ds_p2 = -6.2f, ds_p3 = 0.0f, ds_p4 = 2.0f;   // LogSNR defaults (per-type, see --dist-shift)
-    bool padding_mask = false;                          // mask the padded canvas tail, as stable_audio_3 does without LatCH
+    bool padding_mask = false;                          // mask the padded canvas tail, as stable_audio_3 does with flash_attn
     float duration_padding_sec = 6.0f;                  // text2music schedule headroom (0 = let the model end the piece)
     std::string negative_prompt;                        // CFG negative prompt (only used when cfg_scale != 1)
     float cfg_scale = 1.0f, cfg_rescale = 0.0f, apg_scale = 1.0f, cfg_norm_threshold = 0.0f;

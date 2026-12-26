@@ -144,8 +144,7 @@ padding and output length keep the same behavior.
 `--padding-mask` leaves the last 0 to 2 frames of the padded canvas out of
 self-attention, the feed-forward layers and the guidance projection, as
 stable_audio_3 does when `flash_attn` is installed. Without `flash_attn` it
-masks differently, and its LatCH-guided renders use no mask at all, so leave
-this off to compare with those. Off by default.
+masks differently, which this does not reproduce. Off by default.
 
 ## Configuration
 
