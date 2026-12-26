@@ -86,6 +86,7 @@ it binds to `127.0.0.1` by default (local only). The model loads lazily on the f
 | `POST` | `/generate` | JSON request (below) → **`{success, session_id, seed}`** immediately; generation runs in the background |
 | `POST` | `/generate/loop` | same request plus `bpm`/prompt BPM and `bars` for exact-length loop generation |
 | `GET`  | `/poll_status/<session_id>` | `{success, generation_in_progress, progress, step, total_steps, status, queue_status, ...}`; on `status:"completed"` also `audio_data` (base64 wav) + `meta:{seed}` |
+| `POST` | `/tokenize` | `{text}` → `{tokens, max_tokens}`: a prompt's length and how much of it is read |
 | `POST` | `/unload`   | frees the model (full VRAM release) → `{status:"unloaded"}` |
 | `GET`  | `/init-audio` | `{success, files:[{name,path,bytes}], audio_in_dir, max_upload_bytes}` — the init-audio pool |
 | `POST` | `/init-audio/upload` | multipart `file=` → `{success, name, path, bytes}`; the returned `path` is what you pass as `init_path` |
@@ -231,6 +232,10 @@ point is silent, which only matters if you ask for more output than the conditio
 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how
 `medium-base` is served. `/models/select` is refused while it is in use.
+
+## counting tokens (`POST /tokenize`)
+
+`{text}` gives `{tokens, max_tokens}`: the text encoder reads only the first `max_tokens`.
 
 ## Per-adapter layer filters
 
