@@ -17,7 +17,7 @@ int main() {
         CHECK(out == std::filesystem::u8path(dir) / ok);
     }
 
-    for (const char* bad : {"", ".", "..", ".hidden", "a/b", "a\\b", "/etc/x", "C:x", "a b", "../a", "a\n"}) {
+    for (const char* bad : {"", ".", "..", ".hidden", "a.npy.", "a/b", "a\\b", "/etc/x", "C:x", "a b", "../a", "a\n"}) {
         error.clear();
         CHECK(!sa3::work_file(dir, bad, out, error));
         CHECK(!error.empty());
@@ -25,6 +25,10 @@ int main() {
     CHECK(!sa3::work_file(dir, std::string(129, 'a'), out, error));
     CHECK(sa3::work_file(dir, std::string(128, 'a'), out, error));
     CHECK(!sa3::work_file(dir, std::string("a\0b", 3), out, error));
+
+    CHECK(sa3::same_work_file("a.npy", "A.NPY"));
+    CHECK(!sa3::same_work_file("a.npy", "b.npy"));
+    CHECK(!sa3::same_work_file("a.npy", ""));
 
     // no work folder configured: every name is refused
     error.clear();

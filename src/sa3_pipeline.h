@@ -895,7 +895,8 @@ struct GenParams {
     // keep this off to match a guided render.
     bool padding_mask = false;
 
-    // Starting from a latent instead of audio (time-major [T][C], zero-padded or cropped to the canvas). The
+    // Starting from a latent instead of audio (time-major [T][C], padded with encoded silence or
+    // cropped to the canvas). The
     // length and conditioning stay those of a text render. Without `regenerate` it is re-noised to
     // init_noise_level; with it, those latent frames [from, to) are inpainted and the rest is conditioning.
     std::vector<float> latent_in;
@@ -983,6 +984,15 @@ inline float envelope_amount(const std::vector<std::pair<float, float>>& pts, fl
             return pts[k-1].second + (t - t0) / (t1 - t0) * (pts[k].second - pts[k-1].second);
         }
     return pts.back().second;
+}
+// Why GenParams::sigmas cannot be used, or "" (also when it is empty, which keeps the model's own schedule).
+inline std::string sigmas_error(const GenParams& p) {
+    const std::vector<float>& s = p.sigmas;
+    if (s.empty()) return "";
+    const bool ok = s.size() == (size_t)p.steps + 1 && s.front() > 0.0f && s.front() <= 1.0f && s.back() == 0.0f &&
+                    std::all_of(s.begin(), s.end(), [](float v) { return std::isfinite(v); }) &&
+                    std::is_sorted(s.rbegin(), s.rend());
+    return ok ? "" : "sigmas must be steps + 1 values that never rise and end at 0";
 }
 inline std::string lora_lanes_error(const GenParams& p) {
     auto points_error = [](const std::vector<std::pair<float, float>>& env, const char* what) -> std::string {
@@ -1527,6 +1537,8 @@ inline std::vector<float> Pipeline::decode(const std::vector<float>& latent, int
     if (T <= 0 || latent.size() != (size_t)T * sc_.latent) throw std::invalid_argument("decode: latent size does not match its frame count");
     if (opts.chunk_size < 0 || opts.overlap < 0 || (opts.chunk_size > 0 && opts.overlap >= opts.chunk_size))
         throw std::invalid_argument("invalid decode_chunk_size/decode_overlap");
+    const int ds = sc_.patch_size * sc_.output_seg;
+    if (T >= std::numeric_limits<int>::max() / ds) throw std::invalid_argument("decode: latent is too long");
     throw_if_cancelled(opts.should_cancel);
     ae_loras_.clear();
     if (!AE_.ctx) AE_ = load_gguf(paths_.same.c_str(), backend_);
@@ -1534,9 +1546,23 @@ inline std::vector<float> Pipeline::decode(const std::vector<float>& latent, int
     const std::function<void()> release = [this, &opts]() {
         if (!opts.keep_models) { AE_.free(); ae_applied_.clear(); }
     };
-    std::vector<float> audio = decode_frames(latent.data(), T, opts.chunk_size, opts.overlap,
+    // SAME-S decodes an even number of frames: repeat the last one, then drop its samples.
+    const bool odd = sc_.chunk && T % 2 != 0;
+    std::vector<float> even;
+    if (odd) {
+        even.reserve(latent.size() + sc_.latent);
+        even = latent;
+        even.insert(even.end(), latent.end() - sc_.latent, latent.end());
+    }
+    std::vector<float> audio = decode_frames(odd ? even.data() : latent.data(), T + odd, opts.chunk_size, opts.overlap,
                                              {opts.should_cancel, opts.on_progress, release}, ch, n);
     release();
+    if (odd) {
+        const int padded = n;
+        n = T * ds;
+        for (int c = 1; c < ch; ++c) std::copy_n(audio.begin() + (ptrdiff_t)c * padded, n, audio.begin() + (ptrdiff_t)c * n);
+        audio.resize((size_t)ch * n);
+    }
     return audio;
 }
 
@@ -1560,6 +1586,7 @@ inline std::vector<float> Pipeline::encode(const std::vector<float>& planar, int
     const int model_channels = sc_.out_channels / sc_.patch_size;
     const int ds = sc_.patch_size * sc_.output_seg;
     const int step = sc_.chunk ? 2 : 1;                       // SAME-S needs an even frame count
+    if (n > std::numeric_limits<int>::max() - 2 * ds) throw std::invalid_argument("encode: audio is too long");
     T = std::max(1, (n + ds - 1) / ds);
     T = (T + step - 1) / step * step;
     const int stride = T * ds;
@@ -1583,6 +1610,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     const bool prof = profile_enabled();
     throw_if_cancelled(params.should_cancel);
     if (std::string e = lora_lanes_error(params); !e.empty()) throw std::invalid_argument(e);
+    if (std::string e = sigmas_error(params); !e.empty()) throw std::invalid_argument(e);
 
     // Per-phase lazy loading: load only the model needed at each stage, free when done.
     // Peak VRAM across all phases: max(T5, DiT, SAME) = DiT at 3.0 GB — fits 4 GB cards.
@@ -1983,8 +2011,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                                                        dist_shift, ds_p1, ds_p2, ds_p3, ds_p4,
                                                        params.legacy_schedule);
     if (!params.sigmas.empty()) {
-        if (params.sigmas.size() != (size_t)steps + 1 || std::fabs(params.sigmas[0] - sigma_max) > 1e-4f)
-            throw std::invalid_argument("sigmas must be steps + 1 values starting at the render's noise level");
+        if (std::fabs(params.sigmas[0] - sigma_max) > 1e-4f)
+            throw std::invalid_argument("sigmas must start at the render's noise level");
         sigmas = params.sigmas;
     }
 
@@ -2062,9 +2090,27 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         std::copy(zenc.begin(), zenc.end(), z_init.begin());
     }
 
+    std::vector<char> redo((size_t)T, 0);      // the frames `regenerate` covers
+    for (const auto& [from, to] : params.regenerate)
+        for (int t = std::max(0, from); t < std::min(T, to); t++) redo[(size_t)t] = 1;
+
     if (from_latent) {
+        const int have = (int)std::min((size_t)T, params.latent_in.size() / (size_t)dc.io);
         z_init.assign((size_t)N, 0.0f);
-        std::copy_n(params.latent_in.begin(), std::min(params.latent_in.size(), (size_t)N), z_init.begin());
+        std::copy_n(params.latent_in.begin(), (size_t)have * dc.io, z_init.begin());
+        // Regenerated frames are never read from z_init, so padding they cover needs no silence.
+        if (std::find(redo.begin() + have, redo.end(), 0) != redo.end()) {
+            // A zero latent is not silence. Pad with what audio2audio gets from its silent headroom.
+            if (!AE.ctx) AE = load_gguf(paths_.same.c_str(), backend_);
+            ensure_ae_loras(AE);
+            const int mult = sc.chunk ? 2 : 1;
+            const int sil_T = std::min(T, (T - have + kInitEncodeLookaheadFrames + mult - 1) / mult * mult);
+            const std::vector<float> silence((size_t)sil_T * ds * (sc.out_channels / sc.patch_size), 0.0f);
+            const std::vector<float> zsil = encode_frames(silence.data(), sil_T * ds, sil_T, encode_chunk_size, encode_overlap,
+                                                          {params.should_cancel, params.on_progress, release_all_for_frugal_cancel});
+            std::copy(zsil.end() - (ptrdiff_t)(T - have) * dc.io, zsil.end(), z_init.begin() + (ptrdiff_t)have * dc.io);
+            printf("latent_in: %d of %d frames given, the rest is silence\n", have, T);
+        }
     }
 
     if (sampler != sampling::Sampler::PingPong)
@@ -2133,9 +2179,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                f0, f1, T, f0 * (float)ds / 44100.0f, f1 * (float)ds / 44100.0f);
     } else if (!params.regenerate.empty()) {
         localb.assign((size_t)dc.local_dim * T, 0.0f);
-        std::vector<char> redo((size_t)T, 0);
-        for (const auto& [from, to] : params.regenerate)
-            for (int t = std::max(0, from); t < std::min(T, to); t++) redo[(size_t)t] = 1;
         for (int t = 0; t < T; t++) {
             if (redo[(size_t)t]) continue;
             localb[(size_t)t * dc.local_dim] = 1.0f;
@@ -2161,7 +2204,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     // a 4 GB card OOMs. The release_all_for_frugal_cancel paths and next-gen
     // reloads handle cancellation + subsequent requests respectively.
     if (!keep_models) {
-        if (has_init && AE.ctx) { AE.free(); ae_applied_.clear(); }   // init encode done
+        if ((has_init || from_latent) && AE.ctx) { AE.free(); ae_applied_.clear(); }   // init encode done
         TE.free();
         if (CD_) CD_->free();
     }

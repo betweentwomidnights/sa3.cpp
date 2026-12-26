@@ -186,8 +186,8 @@ accounts for changes in adapter paths, strengths, and filters when reusing the D
 ## latents and float audio (`--work-dir`)
 
 Start the server with `--work-dir DIR` to move latents and float audio through files, for a host that
-edits latents itself. Requests name files **inside** that folder (`[A-Za-z0-9._-]`, not starting with
-`.`), never paths: the server listens on localhost, where any open web page can send it a POST.
+edits latents itself. Requests name files **inside** that folder (`[A-Za-z0-9._-]`, not starting or
+ending with `.`), never paths: the server listens on localhost, where any open web page can send it a POST.
 Without `--work-dir` these fields and routes answer 400.
 
 - Latent: `.npy`, shape `(256, frames)`, float32 (float16 accepted on input), the layout
@@ -196,17 +196,19 @@ Without `--work-dir` these fields and routes answer 400.
 
 | method | path | body / result |
 |---|---|---|
-| `POST` | `/generate` | as above, plus optional `latent_out`, `audio_out`. With `audio_out` the completed poll carries `audio_file` and no `audio_data` |
+| `POST` | `/generate`, `/generate/loop` | as above, plus optional `latent_out`, `audio_out`. With `audio_out` the completed poll carries `audio_file` and no `audio_data` |
 | `POST` | `/decode` | `{latent, audio_out, decode_chunk_size=128, decode_overlap=32, keep_models=false}` |
 | `POST` | `/encode` | `{audio, latent_out, sample_rate=44100, encode_chunk_size=128, encode_overlap=32, keep_models=false}` |
 
-`/decode` and `/encode` use only the autoencoder, apply no loudness processing, and are polled like a
-render. A file with the wrong shape or a NaN fails the job and writes nothing.
+`/decode` and `/encode` use only the autoencoder, apply no LoRAs and no loudness processing, and are polled like a
+render. A file with the wrong shape or a NaN fails the job and writes nothing, and so does one longer than
+`SA3_MAX_DURATION` (300 s) plus 60 s of headroom.
 
 ## starting from a latent (`latent_in`)
 
-`/generate` can start from a latent in the work folder. The length and conditioning are those of a text render
-(`duration`, `duration_padding_sec`, `conditioning_seconds_total`); the latent is zero-padded or cropped to it.
+`/generate` and `/generate/loop` can start from a latent in the work folder. The length and conditioning are those of a text render
+(`duration`, `duration_padding_sec`, `conditioning_seconds_total`); a shorter latent is
+continued with encoded silence, as audio2audio pads its source, and a longer one is cropped.
 
 - `latent_in` alone re-noises it to `init_noise_level`.
 - `regenerate: [[from, to), ...]` inpaints those latent frames (one is 4096 samples) and conditions on the rest.
@@ -217,7 +219,7 @@ render. A file with the wrong shape or a NaN fails the job and writes nothing.
   or at `init_noise_level` when re-noising. It works for plain renders too.
 - `decode: false` stops at the latent; `latent_out` is then required.
 
-Fields that contradict each other are refused.
+Fields that contradict each other are refused. So is an output with the name of its input, whatever the case.
 
 ## LatCH guidance (`latch`)
 
