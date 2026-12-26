@@ -49,10 +49,10 @@ inline ggml_tensor* linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, gg
 }
 
 // Partial NeoX rotary embedding over the first n_dims of each head.
-// a: [head_dim, n_head, seq]; pos: I32 [seq].
+// a: [head_dim, n_head, seq]; pos: I32 [seq]. factors: optional [n_dims/2], divides each frequency.
 inline ggml_tensor* rope_neox(ggml_context* ctx, ggml_tensor* a, ggml_tensor* pos,
-                              int n_dims, float base) {
-    return ggml_rope_ext(ctx, a, pos, nullptr, n_dims, GGML_ROPE_TYPE_NEOX,
+                              int n_dims, float base, ggml_tensor* factors = nullptr) {
+    return ggml_rope_ext(ctx, a, pos, factors, n_dims, GGML_ROPE_TYPE_NEOX,
                          /*n_ctx_orig=*/0, base, /*freq_scale=*/1.0f,
                          /*ext_factor=*/0.0f, /*attn_factor=*/1.0f,
                          /*beta_fast=*/0.0f, /*beta_slow=*/0.0f);
