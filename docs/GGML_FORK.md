@@ -235,6 +235,7 @@ gitlink to its exact commit. Keep every published pin reachable from the public 
 | Upstream 1.2 | — (upstream refresh) | ggml `v1.2.0` (`4b326040`) | `feature/shared-sa3-acestep-v0.17` (PR #26) | `ab697e7b` | CPU, CUDA, Vulkan, Metal |
 | Pre-Volta CUDA graphs | — (CUDA setting) | ggml `v1.2.0` (`4b326040`) | `feature/shared-sa3-acestep-v0.17` (PR #28) | `3957decb` | CPU, CUDA, Vulkan, Metal |
 | CUDA graph partitions | — (optional API) | ggml `v1.2.0` (`4b326040`) | `feature/shared-sa3-acestep-v0.17` (PR #29) | `b0281cbe` | CPU, CUDA, Vulkan, Metal |
+| CUDA `OUT_PROD` with one row | — (bug fix) | ggml `v1.2.0` (`4b326040`) | `feature/shared-sa3-acestep-v0.17` (PR #30) | `fe905a4e` | CPU, CUDA, Vulkan, Metal |
 
 The rows from `3d9d897a` on were filled in after the fact, from `git log --first-parent -p -- ggml`.
 The fork branch is where each pin is reachable today. The PR is the ggml PR that brought the commit in.
