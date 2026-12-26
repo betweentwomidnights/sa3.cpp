@@ -137,6 +137,10 @@ def latent_ops(srv, work, render, z):
         assert ours < 0.02 and ours < 0.2 * zeros, (how, ours, zeros)
         print(f"short latent, {next(iter(how))}: {ours:.4f} from silence, a zero latent would be {zeros:.2f}")
 
+    # unless every padded frame is regenerated: then the padding is never read
+    windows = {"regenerate": [[50, 70], [70, T]]}
+    assert np.array_equal(run(latent_in="short.npy", seed=8, **windows), run(latent_in="zeros.npy", seed=8, **windows))
+
     lin = [1.0, 0.75, 0.5, 0.25, 0.0]
     assert off(run(sigmas=lin), z) > 1e-3
     for bad, named in (({"regenerate": [[1, 2]]}, "latent_in"), ({"hold_depth": [0.5] * T}, "latent_in"),

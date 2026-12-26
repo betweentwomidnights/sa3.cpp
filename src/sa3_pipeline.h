@@ -2035,11 +2035,16 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         std::copy(zenc.begin(), zenc.end(), z_init.begin());
     }
 
+    std::vector<char> redo((size_t)T, 0);      // the frames `regenerate` covers
+    for (const auto& [from, to] : params.regenerate)
+        for (int t = std::max(0, from); t < std::min(T, to); t++) redo[(size_t)t] = 1;
+
     if (from_latent) {
         const int have = (int)std::min((size_t)T, params.latent_in.size() / (size_t)dc.io);
         z_init.assign((size_t)N, 0.0f);
         std::copy_n(params.latent_in.begin(), (size_t)have * dc.io, z_init.begin());
-        if (have < T) {
+        // Regenerated frames are never read from z_init, so padding they cover needs no silence.
+        if (std::find(redo.begin() + have, redo.end(), 0) != redo.end()) {
             // A zero latent is not silence. Pad with what audio2audio gets from its silent headroom.
             if (!AE.ctx) AE = load_gguf(paths_.same.c_str(), backend_);
             ensure_ae_loras(AE);
@@ -2118,9 +2123,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                f0, f1, T, f0 * (float)ds / 44100.0f, f1 * (float)ds / 44100.0f);
     } else if (!params.regenerate.empty()) {
         localb.assign((size_t)dc.local_dim * T, 0.0f);
-        std::vector<char> redo((size_t)T, 0);
-        for (const auto& [from, to] : params.regenerate)
-            for (int t = std::max(0, from); t < std::min(T, to); t++) redo[(size_t)t] = 1;
         for (int t = 0; t < T; t++) {
             if (redo[(size_t)t]) continue;
             localb[(size_t)t * dc.local_dim] = 1.0f;
