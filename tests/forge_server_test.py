@@ -35,7 +35,10 @@ def model_dir(into: Path, skip=()) -> Path:
         if published in skip:
             continue
         src = next(Path(MODELS).resolve() / n for n in locals_ if (Path(MODELS) / n).exists())
-        (into / published).symlink_to(src)
+        try:
+            (into / published).symlink_to(src)
+        except OSError:         # Windows without the symlink privilege
+            os.link(src, into / published)
     return into
 
 
@@ -121,6 +124,18 @@ def latent_ops(srv, work, render, z):
     short = z[:, :50]
     np.save(work / "short.npy", short)
     run(latent_in="short.npy", seed=8, regenerate=[[50, 98]])
+
+    # a short latent goes on as encoded silence, which is not a zero latent
+    np.save(work / "quiet.npy", np.zeros((2, T * 4096), np.float32))
+    assert srv.job("/encode", {"audio": "quiet.npy", "latent_out": "quiet.z.npy"})["status"] == "completed"
+    quiet = np.load(work / "quiet.z.npy")
+    np.save(work / "padded.npy", np.concatenate([short, quiet[:, 50:]], axis=1))
+    np.save(work / "zeros.npy", np.concatenate([short, np.zeros_like(short, shape=(256, T - 50))], axis=1))
+    for how in ({"init_noise_level": 0.5}, {"regenerate": [[20, 40]]}):
+        padded = run(latent_in="padded.npy", seed=8, **how)
+        ours, zeros = (off(run(latent_in=name, seed=8, **how), padded) for name in ("short.npy", "zeros.npy"))
+        assert ours < 0.02 and ours < 0.2 * zeros, (how, ours, zeros)
+        print(f"short latent, {next(iter(how))}: {ours:.4f} from silence, a zero latent would be {zeros:.2f}")
 
     lin = [1.0, 0.75, 0.5, 0.25, 0.0]
     assert off(run(sigmas=lin), z) > 1e-3
