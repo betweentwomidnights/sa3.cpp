@@ -891,8 +891,8 @@ struct GenParams {
     // >0 leaves room so the kept region has no ending — the basis for continuation / loop generation.
     float duration_padding_sec = 6.0f;
     // Leave the padded frames at the end of the canvas out of self-attention and of the guidance
-    // projection, as stable_audio_3's generate() does. Its LatCH-guided path has no such mask, so
-    // keep this off to match a guided render.
+    // projection, as stable_audio_3's generate() does when flash_attn is installed. Its LatCH-guided
+    // path has no such mask, so keep this off to match a guided render.
     bool padding_mask = false;
 
     // Starting from a latent instead of audio (time-major [T][C], padded with encoded silence or
