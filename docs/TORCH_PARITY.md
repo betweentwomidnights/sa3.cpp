@@ -78,7 +78,8 @@ PyTorch's own fp16 and fp32 runs differ by 0.9-1.3% per step and 5.3% in the fin
 - Known remaining differences: the reference masks the 2 headroom frames past
   `seconds + 6 s` out of self-attention (`padding_mask`), which moves the kept frames by 1-2%;
   how much depends on its attention backend (flash-attn varlen excludes them, the SDPA fallback
-  only zeroes their values). The fp16 service also quantizes the normalized seconds to fp16
+  only zeroes their values). `--padding-mask` / `padding_mask: true` reproduces the varlen path;
+  it is off by default. The fp16 service also quantizes the normalized seconds to fp16
   before 10 kHz Fourier features, which moves its seconds token by 7.5%; sa3.cpp's f32 value
   matches the fp32 reference.
 

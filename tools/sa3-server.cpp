@@ -1230,6 +1230,10 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
     params.inpaint_start    = (float)D("inpaint_start", -1.0);
     params.inpaint_end      = (float)D("inpaint_end", -1.0);
     params.duration_padding_sec = (float)D("duration_padding_sec", 6.0);
+    if (yyjson_val* pm = yyjson_obj_get(root, "padding_mask")) {
+        if (!yyjson_is_bool(pm)) { perr = "padding_mask must be true or false"; return false; }
+        params.padding_mask = yyjson_is_true(pm);
+    }
     // A latent as the starting point ("latent_in" itself is read with the other work files).
     if (yyjson_val* dv = yyjson_obj_get(root, "decode")) {
         if (!yyjson_is_bool(dv)) { perr = "decode must be true or false"; return false; }

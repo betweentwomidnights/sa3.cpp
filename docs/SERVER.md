@@ -221,6 +221,12 @@ continued with encoded silence, as audio2audio pads its source, and a longer one
 
 Fields that contradict each other are refused. So is an output with the name of its input, whatever the case.
 
+## padding mask (`padding_mask`)
+
+`padding_mask: true` leaves the padded frames at the end of the canvas out of attention and guidance, as
+stable_audio_3's `generate()` does when `flash_attn` is installed; the default is false. Audio past the masked
+point is silent, which only matters if you ask for more output than the conditioned length plus its headroom.
+
 ## choosing the DiT (`--dit`)
 
 `--dit FILE` loads that DiT in place of the variant's own, with the variant's other files; this is how
