@@ -119,6 +119,16 @@ def is_elf(path):
         return stream.read(4) == b"\x7fELF"
 
 
+def check_build_paths(directory):
+    # CMakeLists.txt maps them away; a build machine's home folder can name its owner.
+    folders = [os.fsencode(folder) + b"/" for folder in (ROOT, Path.home())]
+    for path in directory.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            if any(folder in content for folder in folders):
+                raise ValueError(f"{path.name} contains this machine's folder paths")
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -192,7 +202,7 @@ def main():
                  "-DGGML_CPU_ALL_VARIANTS=ON", "-DGGML_METAL=OFF", "-DSA3_METAL=OFF",
                  "-DSA3_HIP=OFF", "-DGGML_HIP=OFF", "-DSA3_PRIVATE_GGML=OFF",
                  "-DSA3_STATIC=OFF", "-DSA3_BUILD_TOOLS=ON", "-DSA3_BUILD_SAT=ON",
-                 "-DBUILD_TESTING=ON", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
+                 "-DBUILD_TESTING=ON", "-DSA3_TRIM_SOURCE_PATHS=ON", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
                  "-DCMAKE_INSTALL_RPATH=$ORIGIN", "-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF",
                  f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={build / 'bin'}"]
     for backend in ("cuda", "vulkan"):
@@ -283,6 +293,7 @@ def main():
             unpack(archives["core"], extracted)
             if backend:
                 unpack(archives[backend], extracted)
+            check_build_paths(extracted)
             check_loader_paths(extracted)
             command = ["python3", ROOT / "ci/check-runtime-package.py", extracted, args.version,
                        "--expect-platform", platform_key]
