@@ -88,7 +88,7 @@ build_slice() {
     -DGGML_METAL="$2" -DSA3_METAL="$2" -DGGML_METAL_EMBED_LIBRARY=OFF \
     -DGGML_METAL_MACOSX_VERSION_MIN="$DEPLOYMENT_TARGET" -DGGML_METAL_PRECOMPILE_BF16="$2" \
     -DSA3_CUDA=OFF -DSA3_VULKAN=OFF -DSA3_BUILD_TOOLS=ON \
-    -DSA3_BUILD_SAT=ON -DSA3_PRIVATE_GGML=OFF -DBUILD_TESTING=ON
+    -DSA3_BUILD_SAT=ON -DSA3_PRIVATE_GGML=OFF -DSA3_TRIM_SOURCE_PATHS=ON -DBUILD_TESTING=ON
   cmake --build "$BUILD_PATH/$1" --config Release --parallel "$JOBS"
 }
 build_slice arm64 ON
@@ -108,8 +108,27 @@ TOOLS=(sa3-server sat-server sat-generate sa3-train-web sa3-generate sa3-textmus
        sa3-codec sa3-textenc sa3-dit sa3-tokenize sa3-train sa3-lora-convert sa3-audio-analyze
        sa3-quantize sa3-quant-check sa3-quant-eval)
 BINARIES=()
+SLICES="$BUILD_PATH/package/slices"
+mkdir -p "$SLICES"
+# Copy one architecture's build without its LC_RPATHs, which name this machine's build folders. The
+# package needs none: every import becomes @loader_path below. install_name_tool can't delete an rpath
+# that only one slice of a universal file has, so this comes before lipo.
+thin() {  # source, destination
+  local rpaths rpath
+  cp "$1" "$2"
+  rpaths="$(otool -l "$2" | awk '$1 == "cmd" { found = ($2 == "LC_RPATH") }
+    found && $1 == "path" { sub(/^ *path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print }')"
+  while IFS= read -r rpath; do
+    [ -z "$rpath" ] || install_name_tool -delete_rpath "$rpath" "$2"
+  done <<< "$rpaths"
+}
+universal() {  # arm64 build, x86_64 build, name in the package
+  thin "$1" "$SLICES/arm64"
+  thin "$2" "$SLICES/x86_64"
+  lipo -create "$SLICES/arm64" "$SLICES/x86_64" -output "$STAGE/$3"
+}
 for tool in "${TOOLS[@]}"; do
-  lipo -create "$ARM/$tool" "$X86/$tool" -output "$STAGE/$tool"
+  universal "$ARM/$tool" "$X86/$tool" "$tool"
   BINARIES+=("$tool")
 done
 # Merge each dylib's soname once. Metal is arm64-only; Intel has the CPU backend.
@@ -118,9 +137,9 @@ while IFS= read -r arm; do
   if [ "$name" != libsa3.dylib ] && ! [[ "$name" =~ ^libggml[-a-z]*\.[0-9]+\.dylib$ ]]; then continue; fi
   x86="$(find -L "$BUILD_PATH/x86_64" -type f -name "$name" -print -quit)"
   if [ -n "$x86" ]; then
-    lipo -create "$arm" "$x86" -output "$STAGE/$name"
+    universal "$arm" "$x86" "$name"
   elif [[ "$name" =~ ^libggml-metal\.[0-9]+\.dylib$ ]]; then
-    cp "$arm" "$STAGE/$name"
+    thin "$arm" "$STAGE/$name"
   else
     fail "no Intel counterpart for $name"
   fi
@@ -177,6 +196,10 @@ cat > "$STAGE/BUILD-INFO.json" <<EOF
   "built_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
+# No folder of the build machine: on a maintainer's Mac it names the account.
+paths="$(grep -rlaF -e "$ROOT/" -e "$HOME/" "$STAGE" || true)"
+[ -z "$paths" ] || fail "the package contains this machine's folder paths: $paths"
+
 # --- sign -------------------------------------------------------------------
 #
 # Sign the executables and dylibs with hardened runtime and a secure timestamp.
