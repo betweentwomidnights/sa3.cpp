@@ -86,6 +86,7 @@ it binds to `127.0.0.1` by default (local only). The model loads lazily on the f
 | `POST` | `/generate` | JSON request (below) → **`{success, session_id, seed}`** immediately; generation runs in the background |
 | `POST` | `/generate/loop` | same request plus `bpm`/prompt BPM and `bars` for exact-length loop generation |
 | `GET`  | `/poll_status/<session_id>` | `{success, generation_in_progress, progress, step, total_steps, status, queue_status, ...}`; on `status:"completed"` also `audio_data` (base64 wav) + `meta:{seed}` |
+| `POST` | `/encode_prompt` | `{prompt, cond_out}` → a prompt's conditioning as a file, see [`cond_in`](#saved-conditioning-cond_out-cond_in) |
 | `POST` | `/tokenize` | `{text}` → `{tokens, max_tokens}`: a prompt's length and how much of it is read |
 | `POST` | `/unload`   | frees the model (full VRAM release) → `{status:"unloaded"}` |
 | `GET`  | `/init-audio` | `{success, files:[{name,path,bytes}], audio_in_dir, max_upload_bytes}` — the init-audio pool |
@@ -184,15 +185,16 @@ lora `name` resolves to `<adapters-dir>/lora-<name>-*.gguf`; a full `"path"` als
 `keep_models: true` to keep the model resident between requests (lower latency, more VRAM); the server
 accounts for changes in adapter paths, strengths, and filters when reusing the DiT.
 
-## latents and float audio (`--work-dir`)
+## latents, conditioning and float audio (`--work-dir`)
 
-Start the server with `--work-dir DIR` to move latents and float audio through files, for a host that
-edits latents itself. Requests name files **inside** that folder (`[A-Za-z0-9._-]`, not starting or
+Start the server with `--work-dir DIR` to move latents, conditioning and float audio through files, for a host that
+edits them itself. Requests name files **inside** that folder (`[A-Za-z0-9._-]`, not starting or
 ending with `.`), never paths: the server listens on localhost, where any open web page can send it a POST.
 Without `--work-dir` these fields and routes answer 400.
 
 - Latent: `.npy`, shape `(256, frames)`, float32 (float16 accepted on input), the layout
   `stable_audio_3` uses. It is the sampled latent, before latent loudness processing.
+- Conditioning: `.npy`, shape `(256, 768)`, float32 (float16 accepted on input).
 - Audio: `.npy`, shape `(channels, samples)`, float32 at 44.1 kHz.
 
 | method | path | body / result |
@@ -221,6 +223,25 @@ continued with encoded silence, as audio2audio pads its source, and a longer one
 - `decode: false` stops at the latent; `latent_out` is then required.
 
 Fields that contradict each other are refused. So is an output with the name of its input, whatever the case.
+
+## saved conditioning (`cond_out`, `cond_in`)
+
+What the DiT gets from a prompt is a table of 256 text tokens by 768 values. `cond_out` on `/generate` or
+`/generate/loop` saves the one a render used (`cond_file` in the poll reply), and `cond_in` renders from such a file
+in place of `prompt`, which must then be empty. In float32 the result is identical to the prompt's; float16 is close
+but not identical.
+
+- Positions past the end of the prompt hold the model's padding vector. It differs between variants, so a file made
+  with one variant works on another but does not match the prompt there exactly.
+- The duration is not in the file: it is conditioned on from the request, as always.
+- A lane in [`lora_lanes`](#lora-automation-lanes-lora_lanes-lora_envelope) takes its own `cond_in` in place of its
+  `prompt`, so a take can move from one saved file to another.
+- The file need not come from a prompt: an edited, mixed or sampled table works the same way.
+- The negative prompt stays text.
+- A render that needs no other text does not load the text encoder.
+
+`POST /encode_prompt` with `{prompt, cond_out, keep_models=false}` makes the file without rendering. It is polled like
+a render. `capabilities.cond_files` advertises all of this.
 
 ## padding mask (`padding_mask`)
 
@@ -292,7 +313,7 @@ the last.
 ```
 
 Each lane is its own DiT pass per step: the request's `loras` (shared by every pass) followed by
-the lane's adapters, built at the lane's peak and conditioned on the lane's `prompt` if it has one.
+the lane's adapters, built at the lane's peak and conditioned on the lane's `prompt` or `cond_in` if it has one.
 A base pass runs the shared adapters alone on the request's prompt, and per latent frame (~93 ms)
 the step is `v_base + Σ amount_k(t)·(v_k − v_base)`. Every adapter must take the functional path
 ('lora' / 'dora-rows'). Cost is one extra DiT pass per lane per step (CFG doubles it as usual).
@@ -307,7 +328,7 @@ prediction (measured 0.000 / 1.000 on either side of a hard 0 -> 1 edge). `"laye
 which every adapted layer outputs `base + e(t)·(adapted − base)` per token (`sa3::DitEnv` in
 `src/dit.h`); it is cheaper, but self-attention carries the adapter across the timeline, so on the
 same edge the amount-0 side sat 0.62–0.80 of the way to the adapted prediction. Layer mode takes one
-lane, no lane prompt and no shared DiT adapters.
+lane, no lane conditioning and no shared DiT adapters.
 
 Over a full generation the sides still influence each other: the whole canvas is denoised together,
 so neighbouring sections pull towards a common sound. `"lane_isolation": λ` (CLI `--lane-isolation`)

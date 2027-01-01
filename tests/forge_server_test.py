@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sa3-server: latents and float audio through the work folder, /decode, /encode, --dit.
+"""sa3-server: latents, conditioning and float audio through the work folder, /decode, /encode, --dit.
 
 Needs real models, so it is skipped unless SA3_TEST_MODELS names a folder holding them.
 
@@ -160,6 +160,48 @@ def latent_ops(srv, work, render, z):
           f"inpaint keeps {off(inp, z, slice(0, 16)):.2f} and changes {off(inp, z, slice(22, 38)):.2f}")
 
 
+def cond_ops(srv, work, render, z):
+    """cond_out, cond_in, /encode_prompt: saved conditioning stands in for the prompt it came from."""
+    def run(**over):
+        done = srv.job("/generate", {**render, "latent_out": "co.npy", "decode": False, **over})
+        assert done["status"] == "completed", (over, done)
+        return np.load(work / "co.npy")
+
+    def off(a, b):
+        return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+    other = "slow ambient pads"
+    for prompt, name in ((render["prompt"], "drums.npy"), (other, "pads.npy")):
+        done = srv.job("/encode_prompt", {"prompt": prompt, "cond_out": name})
+        assert done["status"] == "completed" and done["cond_file"] == name, done
+    drums, pads = np.load(work / "drums.npy"), np.load(work / "pads.npy")
+    assert drums.shape == (256, 768) and drums.dtype == np.float32, drums.shape
+    assert not np.array_equal(drums[0], pads[0]) and np.array_equal(drums[-1], pads[-1]), "the padding differs by prompt"
+
+    assert np.array_equal(run(cond_out="used.npy"), z) and np.array_equal(np.load(work / "used.npy"), drums)
+    given = {"prompt": "", "cond_in": "drums.npy"}
+    assert np.array_equal(run(**given, cond_out="used.npy"), z), "saved conditioning is not the prompt"
+    assert np.array_equal(np.load(work / "used.npy"), drums)
+    guided = {"cfg_scale": 4.0, "negative_prompt": "vocals"}
+    assert np.array_equal(run(**given, **guided), run(**guided)), "cond_in with a negative prompt"
+
+    np.save(work / "half.npy", drums.astype(np.float16))
+    half, pad = off(run(prompt="", cond_in="half.npy"), z), off(run(prompt="", cond_in="pads.npy"), z)
+    assert half < 0.3 * pad, (half, pad)
+
+    def lane(**how):
+        return {"lora_lanes": [{"envelope": [[0, 0], [3, 1]], **how}]}
+    mixed = run(**lane(prompt=other))
+    assert not np.array_equal(mixed, z)
+    assert np.array_equal(run(**given, **lane(cond_in="pads.npy")), mixed), "a lane's cond_in is not its prompt"
+
+    for array, named in ((z, "(256, 768)"), (np.full_like(drums, np.nan), "non-finite")):
+        np.save(work / "bad.npy", array)
+        done = srv.job("/generate", {**render, "prompt": "", "cond_in": "bad.npy"})
+        assert done["status"] == "failed" and named in done["error"], done
+    print(f"conditioning files: exact in float32, {half:.3f} off in float16, another prompt {pad:.2f}")
+
+
 def main() -> int:
     if not MODELS:
         print("skipped: set SA3_TEST_MODELS")
@@ -202,6 +244,7 @@ def main() -> int:
         print(f"padding_mask changes the latent by {np.linalg.norm(m - z) / np.linalg.norm(z):.3f}")
 
         latent_ops(srv, work, render, z)
+        cond_ops(srv, work, render, z)
 
         # the counts the Hugging Face tokenizer of the model gives
         for text, n in (("", 0), ("drums", 1), ("drum and bass, 174 BPM", 9), ("word " * 400, 401),

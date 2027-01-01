@@ -63,6 +63,7 @@ def main():
             assert health["capabilities"]["model_lifecycle"] is True
             assert health["capabilities"]["lora_layer_filter"] is True
             assert health["capabilities"]["lora_interval"] is True
+            assert health["capabilities"]["cond_files"] is True
             assert health["loaded"] is False and health["loading"] is False and health["error"] is None
             status, ready = request(port, "/ready")
             assert status == 503 and ready["ready"] is False and ready["error"] is None
@@ -105,6 +106,16 @@ def main():
                     ({"decode": False, "latent_out": "z.npy", "audio_out": "a.npy"}, "no audio_out"),
                     ({"regenerate": [[0, 4]]}, "need latent_in"),
                     ({"latent_in": "adapter.gguf", "regenerate": [[0, 4]], "hold_depth": [0.5]}, "cannot be combined"),
+                    ({"cond_out": "../x.npy"}, "file names"),
+                    ({"cond_out": "a.npy", "audio_out": "A.npy"}, "audio_out and cond_out must be different"),
+                    ({"cond_in": "missing.npy"}, "no such file"),
+                    ({"cond_in": "adapter.gguf", "cond_out": "ADAPTER.gguf"}, "overwrite cond_in"),
+                    ({"cond_in": "adapter.gguf", "prompt": "drums"}, "prompt and cond_in"),
+                    ({"lora_lanes": [{"envelope": [[0, 1]], "cond_in": "missing.npy"}]}, "no such file"),
+                    ({"lora_lanes": [{"envelope": [[0, 1]], "cond_in": "adapter.gguf"}],
+                      "latent_out": "adapter.gguf"}, "overwrite cond_in"),
+                    ({"lora_lanes": [{"envelope": [[0, 1]]}, {"envelope": [[0, 1]], "prompt": "x", "cond_in": "adapter.gguf"}]},
+                     "prompt and cond_in"),
                     # automation lanes: rejected before queueing, never a silent take
                     ({"lora_lanes": [{"envelope": [[0, 1e100]]}]}, "finite number"),
                     ({"lora_lanes": [{"envelope": [[1e100, 1]]}]}, "finite number"),
@@ -144,6 +155,11 @@ def main():
                                   ("/encode", {"audio": "adapter.gguf", "latent_out": "adapter.GGUF"})):
                 status, body = request(port, path, payload)
                 assert status == 400 and "overwrite" in body["error"], (path, status, body)
+
+            for payload, message in (({}, "prompt"), ({"prompt": "x"}, "cond_out is required"),
+                                     ({"prompt": "x", "cond_out": "../c.npy"}, "file names"), ([], "prompt")):
+                status, body = request(port, "/encode_prompt", payload)
+                assert status == 400 and message in body["error"], (payload, status, body)
 
             for overrides in ({"seed": 4294967295}, {"splice_source": False, "splice_gain_match": False,
                                     "mask_overlap": 0, "splice_xfade": 0.05}):

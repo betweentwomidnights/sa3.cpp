@@ -1,4 +1,4 @@
-// work_dir.h -- latents and audio cross the HTTP boundary as files in one folder.
+// work_dir.h -- latents, conditioning and audio cross the HTTP boundary as files in one folder.
 //
 // A request names a file, never a path. The server listens on localhost, where any web page the user has
 // open can send it a POST; with plain paths that page could write wherever the user can.
@@ -13,7 +13,7 @@ namespace sa3 {
 // False, with a reason in `error`, when no folder is configured or `name` is not a bare file name.
 inline bool work_file(const std::string& dir, const std::string& name, std::filesystem::path& out, std::string& error) {
     if (dir.empty()) {
-        error = "latent files need the server to be started with --work-dir";
+        error = "work files need the server to be started with --work-dir";
         return false;
     }
     // Windows drops a trailing '.', which would make two names one file.

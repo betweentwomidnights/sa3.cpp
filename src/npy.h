@@ -166,6 +166,25 @@ inline std::vector<float> read_latent(const std::filesystem::path& path, int C, 
     return out;
 }
 
+// Text conditioning, shape (tokens, dim), returned as [tokens][dim].
+inline std::vector<float> read_cond(const std::filesystem::path& path, int tokens, int dim) {
+    Array a = read(path);
+    if (a.shape.size() != 2 || a.shape[0] != (uint64_t)tokens || a.shape[1] != (uint64_t)dim)
+        throw std::runtime_error("npy: conditioning must have shape (" + std::to_string(tokens) + ", " + std::to_string(dim) + ")");
+    for (float v : a.data)
+        if (!std::isfinite(v)) throw std::runtime_error("npy: conditioning has a non-finite value");
+    if (!a.fortran_order) return std::move(a.data);
+    std::vector<float> out(a.data.size());
+    for (int t = 0; t < tokens; ++t)
+        for (int d = 0; d < dim; ++d) out[(size_t)t * dim + d] = a.data[(size_t)d * tokens + t];
+    return out;
+}
+
+inline void write_cond(const std::filesystem::path& path, const float* cond, int tokens, int dim) {
+    if (tokens <= 0 || dim <= 0) throw std::runtime_error("npy: empty conditioning");
+    write(path, cond, (uint64_t)tokens, (uint64_t)dim, /*fortran_order=*/false);
+}
+
 // planar is [ch][n], stored as shape (ch, n).
 inline void write_planar(const std::filesystem::path& path, const float* planar, int ch, int n) {
     if (ch <= 0 || n <= 0) throw std::runtime_error("npy: empty audio");
