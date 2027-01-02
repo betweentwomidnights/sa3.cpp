@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
     bool decode = true;                   // --no-decode: stop at the latent
     const char* decode_p = nullptr;       // --decode: a latent .npy to turn into audio (no generation)
     const char* encode_p = nullptr;       // --encode: a float audio .npy (channels, samples) at 44.1 kHz to turn into a latent
+    sa3::StrengthCurve strength_curve;             // --strength-curve: how much of --init or --latent-in each moment keeps
     std::vector<std::pair<float,float>> lora_envelope;   // --lora-envelope: strength automation
     std::string lora_envelope_mode = "velocity";         // --lora-envelope-mode velocity|layer
     std::vector<sa3::GenParams::LoraLane> lanes;          // --lane ... (see usage)
@@ -192,6 +193,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--inpaint-end")   && i+1 < argc) inpaint_end   = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--lora")   && i+1 < argc) lora_specs.push_back({argv[++i], 1.0f});
         else if (!strcmp(argv[i], "--lora-envelope-mode") && i+1 < argc) lora_envelope_mode = argv[++i];
+        else if (!strcmp(argv[i], "--strength-curve") && i+1 < argc) {
+            if (!parse_envelope(argv[++i], strength_curve, "--strength-curve")) return 1;
+        }
         else if (!strcmp(argv[i], "--lora-envelope") && i+1 < argc) {
             if (!parse_envelope(argv[++i], lora_envelope, "--lora-envelope")) return 1;
         }
@@ -392,6 +396,7 @@ int main(int argc, char** argv) {
                         "                     [--cfg-scale S [--negative-prompt \"...\"] [--cfg-rescale R] [--cfg-interval min,max] [--apg-scale A] [--cfg-norm-threshold T]] [--out song.wav]\n"
                         "                     latents (.npy): [--latent-out F] [--audio-out F] [--no-decode] [--sigmas S0,S1,...,0]\n"
                         "                     [--latent-in F [--init-noise-level L] [--regenerate FROM:TO]... | [--hold-depth D0,D1,...]]\n"
+                        "                     [--strength-curve SEC:S,SEC:S...]  (with --init or --latent-in: 0 keeps, 1 regenerates)\n"
                         "                     conditioning (.npy): [--cond-out F] [--cond-in F  in place of --prompt] | --encode-prompt \"...\" --cond-out F  text encoder alone\n"
                         "                     autoencoder alone: --decode LATENT --audio-out F | --encode AUDIO --latent-out F\n"
                         "                     continuation splice (with --init + --inpaint-start): [--no-splice] [--mask-overlap SEC] [--splice-xfade SEC] [--no-splice-gain-match]\n");
@@ -474,6 +479,7 @@ int main(int argc, char** argv) {
     params.legacy_schedule   = legacy_schedule;
     params.regenerate        = std::move(regenerate);
     params.hold_depth        = std::move(hold_depth);
+    params.strength_curve    = std::move(strength_curve);
     params.sigmas            = std::move(sigmas);
     params.decode            = decode;
     params.sampler           = sampler;

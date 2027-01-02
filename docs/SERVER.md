@@ -224,6 +224,34 @@ continued with encoded silence, as audio2audio pads its source, and a longer one
 
 Fields that contradict each other are refused. So is an output with the name of its input, whatever the case.
 
+## strength curve (`strength_curve`)
+
+How much of a source each moment keeps, as `[seconds, strength]` points on `/generate` or `/generate/loop`. The source is
+`init_path` or `latent_in`.
+
+```json
+{"prompt": "warm piano", "init_path": "in.wav", "strength_curve": [[0, 0], [4, 0], [6, 1], [10, 1], [10, 0.3]]}
+```
+
+| strength | what happens there |
+|---|---|
+| 0 | the source is kept: its latent frames exactly, and with `init_path` its audio too (before loudness safety), faded over 150 ms inside the kept part |
+| between | the source is changed, more the higher the strength |
+| 1 | regenerated, as `inpaint_start`/`inpaint_end` and `regenerate` do |
+
+- The curve is linear between points and flat before the first and after the last. Two points at the same time are a
+  jump. A jump between very different strengths can be heard as a seam; a ramp avoids it.
+- In between, a frame follows the source for the first steps and is free for the rest. On the default 8 steps, 0.2,
+  0.4, 0.6 and 0.8 free the last 1, 2, 3 and 4, and just under 1 frees 5.
+- With `init_path` the output is as long as the source. A strength above 0 past its end continues it up to there.
+  With `latent_in` the length comes from the request, as always.
+- It takes the place of `inpaint_start`, `inpaint_end`, `fixed_prefix`, `regenerate` and `hold_depth`, which are refused
+  next to it, and of `init_noise_level`, which is ignored. `sigmas` must start at 1.
+- `splice_source: false` leaves the kept audio as decoded.
+
+`capabilities.strength_curve` advertises this. The CLI has `--strength-curve 0:0,4:0,6:1`. The strength scale comes from
+[AI_Audio](https://github.com/aiXander/AI_Audio).
+
 ## saved conditioning (`cond_out`, `cond_in`)
 
 What the DiT gets from a prompt is a table of 256 text tokens by 768 values. `cond_out` on `/generate` or

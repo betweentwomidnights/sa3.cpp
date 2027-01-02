@@ -116,6 +116,9 @@ sa3-generate --model medium --duration 30 --latent-in z.npy --regenerate 80:160 
 `--regenerate`, `--hold-depth` and `--sigmas` work as the server's
 [`regenerate`, `hold_depth` and `sigmas`](SERVER.md#starting-from-a-latent-latent_in).
 
+`--strength-curve 0:0,4:0,6:1` sets how much of `--init` or `--latent-in` each moment keeps, as the server's
+[`strength_curve`](SERVER.md#strength-curve-strength_curve).
+
 ## Saved conditioning
 
 `--cond-out FILE.npy` saves the text conditioning a render used (256 x 768), and `--cond-in` renders from such a file

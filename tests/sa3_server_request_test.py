@@ -67,6 +67,7 @@ def main():
             assert health["capabilities"]["lora_interval"] is True
             assert health["capabilities"]["cond_files"] is True
             assert health["capabilities"]["cond_sample"] is True
+            assert health["capabilities"]["strength_curve"] is True
             assert health["loaded"] is False and health["loading"] is False and health["error"] is None
             status, ready = request(port, "/ready")
             assert status == 503 and ready["ready"] is False and ready["error"] is None
@@ -126,6 +127,14 @@ def main():
                     ({"lora_lanes": [{"envelope": [[0, -0.5]]}]}, "[0, 100]"),
                     ({"lora_lanes": [{"envelope": [[0, 500]]}]}, "[0, 100]"),
                     ({"lora_lanes": [{"envelope": [[0]]}]}, "[seconds, amount]"),
+                    ({"strength_curve": 0.5}, "must be an array"),
+                    ({"strength_curve": []}, "must be an array"),
+                    ({"strength_curve": [[0]]}, "strength_curve: each point"),
+                    ({"strength_curve": [[0, 1]]}, "needs a source"),
+                    ({"strength_curve": [[0, 1.5]], "latent_in": "adapter.gguf"}, "from 0 to 1"),
+                    ({"strength_curve": [[9999, 1]], "latent_in": "adapter.gguf"}, "within"),
+                    ({"strength_curve": [[0, 1]], "latent_in": "adapter.gguf", "regenerate": [[0, 4]]}, "takes the place of"),
+                    ({"strength_curve": [[0, 1]], "latent_in": "adapter.gguf", "inpaint_start": 1}, "takes the place of"),
                     ({"cond_sample": "cross"}, "must be an object"),
                     ({"cond_sample": {}}, "pool is empty"),
                     ({"cond_sample": {"prompts": ["a", 3]}}, "array of strings"),
