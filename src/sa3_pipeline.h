@@ -35,6 +35,7 @@
 #include "rng.h"
 #include "sampling.h"
 #include "cond_sample.h"
+#include "strength_curve.h"
 #include "audio_post.h"
 
 #include <algorithm>
@@ -884,6 +885,11 @@ struct GenParams {
     // Per-frame release for a re-noised latent: a frame follows its source, noised to the current sigma, until
     // sigma has fallen to its depth. One value per canvas frame.
     std::vector<float> hold_depth;
+    // How much of the source (init_audio or latent_in) each moment keeps: breakpoints (seconds, strength), read as
+    // lora_envelope's are. 0 keeps it, 1 regenerates it, in between it is changed more the higher the strength
+    // (strength_curve.h). Takes the place of init_noise_level, inpaint_*, regenerate and hold_depth. A strength
+    // above 0 past the end of init_audio continues it up to there.
+    StrengthCurve strength_curve;
     // The noise schedule itself, steps + 1 values from the starting level down to 0. Empty: the model's own.
     std::vector<float> sigmas;
     bool decode = true;             // false: stop at the latent, GenResult::samples stays empty
@@ -973,6 +979,18 @@ inline std::string sigmas_error(const GenParams& p) {
                     std::all_of(s.begin(), s.end(), [](float v) { return std::isfinite(v); }) &&
                     std::is_sorted(s.rbegin(), s.rend());
     return ok ? "" : "sigmas must be steps + 1 values that never rise and end at 0";
+}
+// Why GenParams::strength_curve cannot be used, or "" (also when it is empty). `has_source`: there is init audio or a latent.
+inline std::string strength_curve_error(const GenParams& p, bool has_source) {
+    if (p.strength_curve.empty()) return "";
+    if (p.strength_curve.size() > kMaxEnvelopePoints) return "strength_curve: at most 256 points";
+    for (const auto& [t, strength] : p.strength_curve)
+        if (!std::isfinite(t) || t < 0.0f || !(strength >= 0.0f && strength <= 1.0f))
+            return "strength_curve: each point needs a time from 0 and a strength from 0 to 1";
+    if (!has_source) return "strength_curve needs a source: init audio or latent_in";
+    if (p.inpaint_start >= 0.0f || p.inpaint_end >= 0.0f || p.fixed_prefix || !p.regenerate.empty() || !p.hold_depth.empty())
+        return "strength_curve takes the place of inpaint_start, inpaint_end, fixed_prefix, regenerate and hold_depth";
+    return "";
 }
 inline std::string lora_lanes_error(const GenParams& p) {
     auto points_error = [](const std::vector<std::pair<float, float>>& env, const char* what) -> std::string {
@@ -1718,6 +1736,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     throw_if_cancelled(params.should_cancel);
     if (std::string e = lora_lanes_error(params); !e.empty()) throw std::invalid_argument(e);
     if (std::string e = sigmas_error(params); !e.empty()) throw std::invalid_argument(e);
+    if (std::string e = strength_curve_error(params, !params.init_audio.empty() || !params.latent_in.empty()); !e.empty())
+        throw std::invalid_argument(e);
 
     // Per-phase lazy loading: load only the model needed at each stage, free when done.
     // Peak VRAM across all phases: max(T5, DiT, SAME) = DiT at 3.0 GB — fits 4 GB cards.
@@ -1749,8 +1769,9 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     const float cfg_interval_min = params.cfg_interval_min, cfg_interval_max = params.cfg_interval_max;
     const float apg_scale = params.apg_scale, cfg_norm_threshold = params.cfg_norm_threshold;
     const bool do_cfg = (cfg_scale != 1.0f);
-    const bool inpaint = (inpaint_start >= 0.0f || inpaint_end >= 0.0f);
     const bool has_init = !params.init_audio.empty();
+    const StrengthCurve curve = sorted_envelope(params.strength_curve);
+    const bool inpaint = inpaint_start >= 0.0f || inpaint_end >= 0.0f || (has_init && !curve.empty());
     // The GGUF header routes adapters to the DiT or to the autoencoder before either is loaded.
     std::vector<LoraSpec> dit_loras_want;
     std::vector<std::pair<std::string, float>> ae_want;
@@ -1819,6 +1840,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
 
     // ---------- init audio: pad + derive output T (overrides params.frames) ----------
     std::vector<float> init_audio; int init_L = 0;
+    int curve_n_samp = 0;  // output length of a strength curve over init audio
     int init_src_n = 0;    // valid samples in init_audio; init_L is the padded stride, not this
     TransformDuration transform_length;
     if (has_init) {
@@ -1848,6 +1870,11 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         const int mult = sc.chunk ? 2 * ds : ds;
         int want = n_samp;
         if (inpaint && inpaint_end > 0.0f) want = std::max(want, (int)(inpaint_end * 44100.0f));
+        if (!curve.empty()) {
+            const double end = strength_curve_end(curve) * 44100.0;
+            if (end > std::numeric_limits<int>::max() / 2) throw std::invalid_argument("strength_curve ends too late");
+            want = curve_n_samp = std::max(want, (int)std::lround(end));
+        }
         if (inpaint && params.inpaint_padding_sec > 0.0f) {
             const double padded = want + (double)params.inpaint_padding_sec * 44100.0;
             if (padded > std::numeric_limits<int>::max() - mult)
@@ -1946,11 +1973,13 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         fprintf(stderr, "[sa3] SAME-L %s flash attention enabled: F16 band mask %.1f MiB\n",
                 same_l_flash_mode == 2 ? "local" : "full", mask_mib);
     }
-    const bool from_latent = !params.latent_in.empty(), renoise_latent = from_latent && params.regenerate.empty();
+    const bool from_latent = !params.latent_in.empty(), renoise_latent = from_latent && params.regenerate.empty() && curve.empty();
     if (from_latent && (has_init || inpaint))
         throw std::invalid_argument("latent_in cannot be combined with init audio");
     if (!from_latent && (!params.regenerate.empty() || !params.hold_depth.empty()))
         throw std::invalid_argument("regenerate and hold_depth need latent_in");
+    if (!curve.empty() && dc.local_dim <= 0)
+        throw std::invalid_argument("this model cannot inpaint (dit.local_dim is 0)");
     if (from_latent && params.latent_in.size() % (size_t)dc.io != 0)
         throw std::invalid_argument("latent_in is not a whole number of latent frames");
     if (!params.regenerate.empty() && (dc.local_dim <= 0 || !params.hold_depth.empty()))
@@ -2104,13 +2133,22 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     // The regenerated window [inpaint_f0, inpaint_f1) in latent frames, decided once: the init
     // encode can stop short of it, and the local conditioning below masks it.
     int inpaint_f0 = 0, inpaint_f1 = 0;
-    if (inpaint) {
+    if (inpaint && curve.empty()) {
         auto ceil_div = [](int a, int b){ return (a + b - 1) / b; };
         const int sa = (int)(mask_start * 44100.0f);
         const int ea = inpaint_end < 0 ? T*ds : (int)(inpaint_end * 44100.0f);
         inpaint_f0 = std::max(0, std::min(T, ceil_div(sa, ds)));
         inpaint_f1 = std::max(inpaint_f0, std::min(T, ceil_div(ea, ds)));
     }
+    // A strength curve over the canvas. Kept frames are conditioning and are put back at the end.
+    std::vector<float> strength(curve.empty() ? 0 : (size_t)T);
+    std::vector<char> kept(strength.size());
+    for (size_t t = 0; t < strength.size(); t++) {
+        strength[t] = envelope_amount(curve, ((float)t + 0.5f) * (float)ds / 44100.0f);
+        kept[t] = strength[t] <= 0.0f;
+        if (strength[t] < 1.0f) inpaint_f0 = (int)t + 1;      // the source is read up to here
+    }
+    if (!curve.empty()) inpaint_f1 = T;
     // Match the host reference's round(samples / downsampling_ratio), with
     // at least one token for a positive source, independently of ceil-based
     // local-conditioning bounds. Encode enough for either kind of mask.
@@ -2213,7 +2251,12 @@ inline GenResult Pipeline::generate(const GenParams& params) {
 
     // ---------- inpaint: build local_add_cond = [mask(1) | z_init*mask(256)] ----------
     std::vector<float> localb;
-    if (inpaint) {
+    if (!curve.empty()) {
+        localb.assign((size_t)dc.local_dim * T, 0.0f);       // filled per step
+        printf("strength curve: %d of %d latent frames kept, %d regenerated, the rest in between\n",
+               (int)std::count(kept.begin(), kept.end(), 1), T,
+               (int)std::count_if(strength.begin(), strength.end(), [](float s) { return s >= 1.0f; }));
+    } else if (inpaint) {
         const int f0 = inpaint_f0, f1 = inpaint_f1;
         localb.assign((size_t)dc.local_dim * T, 0.0f);
         for (int t = 0; t < T; t++) {
@@ -2520,7 +2563,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     build_dit_graph();
     std::vector<int32_t> posb(S); for (int i = 0; i < S; i++) posb[i] = i;
     const float one = 1.0f;
-    std::vector<float> tf, vbuf(N), vbuf_unc, vcfg;   // vbuf = conditioned velocity; vcfg = guided (CFG)
+    std::vector<float> tf, vbuf(N), vbuf_unc, vcfg, vheld;   // vbuf = conditioned velocity; vcfg = guided (CFG); vheld = with a strength curve
     sampling::RfDpmppState dpmpp;
     dpmpp.log_snr_clamp = 1e-10f;   // stable_audio_3's sample_flow_dpmpp
     double dit_upload = 0.0, dit_compute = 0.0, dit_download_update = 0.0;
@@ -2541,6 +2584,13 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         }
         double ts = wall_time_s();
         iso_sigma = sigmas[i];
+        // The model is told to keep a frame for as long as it is mostly held to the source.
+        for (size_t t = 0; t < strength.size(); t++) {
+            const float m = kept[t] || strength_hold(strength[t], sigmas, i) >= 0.5f ? 1.0f : 0.0f;
+            float* row = &localb[t * (size_t)dc.local_dim];
+            row[0] = m;
+            for (int c = 0; c < dc.io; c++) row[1 + c] = z_init[t * (size_t)dc.io + c] * m;
+        }
         ggml_backend_tensor_set(cross, crossb.data(), 0, crossb.size()*sizeof(float));
         ggml_backend_tensor_set(glob,  globb.data(),  0, globb.size()*sizeof(float));
         ggml_backend_tensor_set(pos_d, posb.data(),   0, posb.size()*sizeof(int32_t));
@@ -2584,6 +2634,17 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                              cfg_scale, apg_scale, cfg_rescale, cfg_norm_threshold, n_valid);
             v_use = vcfg.data();
         }
+        // A held frame's clean estimate x - t*v becomes the source, so the sampler noises it like every other frame.
+        if (!strength.empty() && tcur > 0.0f) {
+            vheld.assign(v_use, v_use + N);
+            for (size_t t = 0; t < strength.size(); t++) {
+                const float h = strength_hold(strength[t], sigmas, i + 1);
+                if (h <= 0.0f) continue;
+                for (size_t j = t * (size_t)dc.io; j < (t + 1) * (size_t)dc.io; j++)
+                    vheld[j] += h * ((host_x[j] - z_init[j]) / tcur - vheld[j]);
+            }
+            v_use = vheld.data();
+        }
         parity.put("step" + std::to_string(i) + "_x.f32", host_x.data(), host_x.size());
         parity.put("step" + std::to_string(i) + "_v.f32", v_use, (size_t)N);
         // Kept frames are re-noised as each reference sampler does: on the x the ODE step starts from,
@@ -2608,6 +2669,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                    (do_cfg && tcur >= cfg_interval_min && tcur <= cfg_interval_max) ? "  (cfg)" : "");
         if (params.should_cancel && params.should_cancel()) { dit_cancelled = true; break; }
     }
+    for (size_t t = 0; t < kept.size(); t++)
+        if (kept[t]) std::copy_n(&z_init[t * (size_t)dc.io], dc.io, &host_x[t * (size_t)dc.io]);
     profile_log(prof, "dit_upload", dit_upload);
     profile_log(prof, "dit_compute", dit_compute);
     profile_log(prof, "dit_get_update", dit_download_update);
@@ -2677,6 +2740,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
 
     // truncate the padded canvas back to the requested length (planar -> compact each channel)
     int out_n_samp = has_init && !inpaint ? init_src_n : eff_frames * sc.patch_size * sc.output_seg;
+    if (curve_n_samp > 0) out_n_samp = curve_n_samp;
     if (params.target_n_samp > 0) out_n_samp = params.target_n_samp;
     if (out_n_samp != n_samp) {
         std::vector<float> tr((size_t)out_n_samp * n_ch, 0.0f);
@@ -2685,6 +2749,8 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             memcpy(&tr[(size_t)c*out_n_samp], &ab[(size_t)c*n_samp], (size_t)copy_n*sizeof(float));
         ab = std::move(tr);
     }
+    if (has_init && !curve.empty() && params.splice.enabled)
+        paste_kept_source(ab, out_n_samp, n_ch, init_audio.data(), init_src_n, init_L, kept, ds);
     if (splice_source)
         splice_continuation_source(ab, out_n_samp, n_ch, init_audio.data(), init_src_n, init_L,
                                    n_ch, mask_start, 44100, params.splice, splice_meta);

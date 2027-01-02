@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -241,6 +242,52 @@ def sample_ops(srv, work, render):
     print("cond_sample: cross deals real tokens, bag centres on the pool, both repeat")
 
 
+def curve_ops(srv, work, render, z):
+    """strength_curve: kept, regenerated and in-between stretches of a latent and of a WAV."""
+    T, fps = z.shape[1], 44100 / 4096
+    base = {**render, "prompt": "slow ambient pads", "seed": 8, "steps": 8, "latent_out": "cu.npy"}
+
+    def run(**over):
+        done = srv.job("/generate", {**base, **over})
+        assert done["status"] == "completed", (over, done)
+        return np.load(work / "cu.npy")
+
+    def off(a, b, frames=slice(None)):
+        return float(np.linalg.norm(a[:, frames] - b[:, frames]) / np.linalg.norm(b[:, frames]))
+
+    src = {"latent_in": "g.npy", "decode": False, "conditioning_seconds_total": 3.0}
+    edge = [[0, 0], [20 / fps, 0], [20 / fps, 1]]
+    hard, old = run(**src, strength_curve=edge), run(**src, regenerate=[[20, T]])
+    assert np.array_equal(hard[:, :20], z[:, :20]), "kept frames are not the source"
+    assert np.array_equal(hard[:, 20:], old[:, 20:]), "a 0/1 curve is not the same inpaint as regenerate"
+    assert np.array_equal(run(**src, strength_curve=[[0, 0]]), z), "strength 0 is not the source"
+    flat = {s: run(**src, strength_curve=[[0, s]]) for s in (0.2, 0.4, 0.6, 0.8, 1.0)}
+    moved = [off(x, z) for x in flat.values()]
+    assert moved[0] < 0.6 * moved[-1] and all(a < b + 0.05 for a, b in zip(moved, moved[1:])), moved
+    # Free at the start, held later: each end against the same frames of a flat curve.
+    fall, start, later = run(**src, strength_curve=[[0, 1], [1, 0.1]]), slice(0, 8), slice(12, 24)
+    assert off(fall, z, start) > 1.5 * off(flat[0.2], z, start), "the free end of the curve is held"
+    assert off(fall, z, later) < 0.5 * off(flat[1.0], z, later), "the held end of the curve is free"
+
+    # a WAV: kept audio comes back sample for sample, and a curve past the end continues it
+    seconds = 4.3
+    t = np.arange(int(seconds * 44100)) / 44100
+    wav = (0.3 * np.sin(2 * np.pi * 220 * t) * (1 + np.sin(2 * np.pi * 2 * t)) * 16000).astype("<i2")
+    with wave.open(str(work / "tone.wav"), "wb") as w:
+        w.setnchannels(2), w.setsampwidth(2), w.setframerate(44100)
+        w.writeframes(np.repeat(wav, 2).tobytes())
+    tone = np.repeat(wav[None] / 32768, 2, 0)
+    for curve, end in (([[0, 0], [1, 0], [1, 1], [2, 1], [2, 0]], seconds), ([[0, 0], [4, 0], [4, 1], [6, 1]], 6)):
+        run(init_path=str(work / "tone.wav"), strength_curve=curve, audio_out="cu.audio.npy")
+        a = np.load(work / "cu.audio.npy")
+        assert a.shape == (2, round(end * 44100)) and np.isfinite(a).all(), (a.shape, end)
+        keep = slice(0, 35000) if end == seconds else slice(0, int(3.7 * 44100))
+        assert np.abs(a[:, keep] - tone[:, keep]).max() < 1e-4, "kept audio is not the source"
+        new = slice(48000, 80000) if end == seconds else slice(5 * 44100, 6 * 44100)
+        assert np.abs(a[:, new]).max() > 1e-3 and (end > seconds or np.abs(a[:, new] - tone[:, new]).max() > 1e-2), "nothing was regenerated"
+    print("strength_curve: " + " / ".join(f"{m:.2f}" for m in moved) + " from the source at 0.2 to 1, kept audio exact")
+
+
 def main() -> int:
     if not MODELS:
         print("skipped: set SA3_TEST_MODELS")
@@ -285,6 +332,7 @@ def main() -> int:
         latent_ops(srv, work, render, z)
         cond_ops(srv, work, render, z)
         sample_ops(srv, work, render)
+        curve_ops(srv, work, render, z)
 
         # the counts the Hugging Face tokenizer of the model gives
         for text, n in (("", 0), ("drums", 1), ("drum and bass, 174 BPM", 9), ("word " * 400, 401),

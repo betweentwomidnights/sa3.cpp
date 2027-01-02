@@ -216,6 +216,7 @@ bool parse_work_files(yyjson_val* root, const sa3::GenParams& params, ForgeJob& 
     }
 
     const bool from_latent = !in_name.empty();
+    if (err = sa3::strength_curve_error(params, from_latent || !params.init_audio.empty()); !err.empty()) return false;
     if (from_latent && !params.init_audio.empty())
         err = "latent_in and init_path are two starting points; give one";
     else if (!from_latent && (!params.regenerate.empty() || !params.hold_depth.empty()))
@@ -1491,6 +1492,15 @@ bool parse_generate_request(yyjson_val* root, const std::string& adir,
         }
         if (out.size() > 256) perr = std::string(field) + ": at most 256 points";
     };
+
+    // "strength_curve": [[sec, strength], ...] -- how much of init_path or latent_in each moment keeps
+    if (yyjson_val* cv = yyjson_obj_get(root, "strength_curve"); cv && !yyjson_is_null(cv) && perr.empty()) {
+        if (yyjson_is_arr(cv) && yyjson_arr_size(cv)) parse_points(cv, params.strength_curve, "strength_curve");
+        else perr = "strength_curve must be an array of [seconds, strength] points";
+        for (const auto& point : params.strength_curve)
+            if (perr.empty() && point.first > max_duration)
+                perr = "strength_curve: points must lie within " + json_num(max_duration) + " seconds";
+    }
 
     parse_loras(yyjson_obj_get(root, "loras"), params.loras);
 
