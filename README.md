@@ -104,6 +104,8 @@ some shoutouts:
 - [Bakobiibizo](https://github.com/Bakobiibizo) — LoRA training work.
 - [tinycrops](https://github.com/tinycrops) — LoRA automation lanes.
 - [pillopaus-project](https://github.com/pillopaus-project) — the web interface.
+- [aiXander](https://github.com/aiXander) — we're incorporating ideas from [AI_Audio](https://github.com/aiXander/AI_Audio),
+  starting with saved conditioning and promptless sampling.
 
 [Stability AI's Stable Audio 3](https://github.com/Stability-AI/stable-audio-3) and
 [stable-audio-tools](https://github.com/Stability-AI/stable-audio-tools) provide the

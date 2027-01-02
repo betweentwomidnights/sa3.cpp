@@ -202,6 +202,45 @@ def cond_ops(srv, work, render, z):
     print(f"conditioning files: exact in float32, {half:.3f} off in float16, another prompt {pad:.2f}")
 
 
+def sample_ops(srv, work, render):
+    """cond_sample: conditioning drawn from a pool of prompts."""
+    def run(sample, path="/generate", **over):
+        body = {"cond_out": "s.npy", "cond_sample": sample}
+        if path == "/generate":
+            body = {**render, "prompt": "", "latent_out": "so.npy", "decode": False, **body, **over}
+        done = srv.job(path, body)
+        assert done["status"] == "completed", (sample, done)
+        return done["cond_sample"], np.load(work / "s.npy"), np.load(work / "so.npy")
+
+    pool = ["slow ambient pads, warm tape", "drum and bass, chopped amen break", "solo jazz piano", "acid techno"]
+    rows = {}
+    for p in pool:
+        assert srv.job("/encode_prompt", {"prompt": p, "cond_out": "p.npy"})["status"] == "completed"
+        rows[p] = np.load(work / "p.npy")
+    pad = rows[pool[0]][-1]
+
+    ask = {"prompts": pool, "seed": 3, "sources": 2, "tokens": 12}
+    info, cross, z = run(ask)
+    assert info["sampler"] == "cross" and info["tokens"] == 12 and info["seed"] == 3 and len(info["sources"]) == 2, info
+    for i, row in enumerate(cross[:12]):
+        assert (rows[info["sources"][i % 2]] == row).all(1).any(), f"token {i} is not one of its source's"
+    assert (cross[12:] == pad).all() and np.isfinite(z).all()
+    again, same, z2 = run(ask, seed=8)
+    assert again == info and np.array_equal(same, cross) and not np.array_equal(z2, z), "the draw moved with the render's seed"
+    assert np.array_equal(run(ask, "/encode_prompt")[1], cross)
+    assert srv.job("/generate", {**render, "prompt": "", "cond_in": "s.npy", "latent_out": "si.npy", "decode": False})[
+        "status"] == "completed" and np.array_equal(np.load(work / "si.npy"), z), "a saved draw is not the draw"
+
+    info, default, _ = run({"prompts": pool})
+    assert info["seed"] == render["seed"] and len(info["sources"]) == 3, info
+    info, bag, z = run({**ask, "sampler": "bag", "sources": None})
+    assert info == {"sampler": "bag", "seed": 3, "tokens": 12} and (bag[12:] == pad).all() and np.isfinite(z).all(), info
+    mean = run({"sampler": "bag", "prompts": pool, "tokens": 2, "temperature": 0}, "/encode_prompt")[1][:2]
+    tokens = np.concatenate([r[~(r == pad).all(1)] for r in rows.values()])
+    assert np.abs(mean - tokens.mean(0)).max() < 1e-3 * np.abs(tokens).max(), "temperature 0 is not the mean token"
+    print("cond_sample: cross deals real tokens, bag centres on the pool, both repeat")
+
+
 def main() -> int:
     if not MODELS:
         print("skipped: set SA3_TEST_MODELS")
@@ -245,6 +284,7 @@ def main() -> int:
 
         latent_ops(srv, work, render, z)
         cond_ops(srv, work, render, z)
+        sample_ops(srv, work, render)
 
         # the counts the Hugging Face tokenizer of the model gives
         for text, n in (("", 0), ("drums", 1), ("drum and bass, 174 BPM", 9), ("word " * 400, 401),

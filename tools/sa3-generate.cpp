@@ -9,6 +9,7 @@
 #include "lora.h"
 #include "sa3_pipeline.h"
 #include "npy.h"
+#include "prompt_pool.h"
 #include "env.h"
 #include "rng.h"
 #include "wav.h"
@@ -73,6 +74,9 @@ int main(int argc, char** argv) {
     const char* cond_in_p = nullptr;      // --cond-in: such a file in place of a prompt
     std::vector<const char*> lane_cond_p; // --lane-cond-in, one per lane
     const char* encode_prompt_p = nullptr;  // --encode-prompt: a prompt to turn into conditioning (no generation)
+    sa3::CondSample sample;               // --cond-sample: conditioning drawn from --pool in place of a prompt
+    bool sample_set = false;
+    long long sample_seed = -1;           // --sample-seed; negative = the render's
     bool prompt_set = false;
     std::vector<std::pair<int, int>> regenerate;   // --regenerate FROM:TO (latent frames)
     std::vector<float> hold_depth, sigmas;         // --hold-depth, --sigmas
@@ -133,6 +137,17 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--cond-out") && i+1 < argc) cond_out_p = argv[++i];
         else if (!strcmp(argv[i], "--cond-in")  && i+1 < argc) cond_in_p = argv[++i];
         else if (!strcmp(argv[i], "--encode-prompt") && i+1 < argc) encode_prompt_p = argv[++i];
+        else if (!strcmp(argv[i], "--cond-sample") && i+1 < argc) { sample.sampler = argv[++i]; sample_set = true; }
+        else if (!strcmp(argv[i], "--pool") && i+1 < argc) {
+            if (!sa3::load_prompt_file(std::filesystem::u8path(argv[++i]), sample.prompts)) {
+                fprintf(stderr, "--pool: cannot read prompts from %s\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (!strcmp(argv[i], "--sample-seed") && i+1 < argc) sample_seed = strtoll(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--sample-tokens") && i+1 < argc) sample.tokens = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--sample-sources") && i+1 < argc) sample.sources = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--sample-temperature") && i+1 < argc) sample.temperature = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--no-decode")) decode = false;
         else if (!strcmp(argv[i], "--regenerate") && i+1 < argc) {
             int from = 0, to = 0, used = 0;
@@ -438,7 +453,7 @@ int main(int argc, char** argv) {
     if (cond_p) paths.cond = cond_p;
 
     sa3::GenParams params;
-    params.prompt            = cond_in_p && !prompt_set ? "" : prompt;
+    params.prompt            = (cond_in_p || sample_set) && !prompt_set ? "" : prompt;
     params.frames            = frames;
     params.target_n_samp     = target_n_samp;
     params.steps             = steps;
@@ -527,6 +542,13 @@ int main(int argc, char** argv) {
             return path ? sa3::npy::read_cond(std::filesystem::u8path(path), pipe.text_tokens(), pipe.text_dim()) : std::vector<float>();
         };
         params.cond_in = read_cond(cond_in_p);
+        if (sample_set) {
+            if (cond_in_p || prompt_set) throw std::invalid_argument("--cond-sample takes the place of --prompt and --cond-in");
+            sample.seed = sample_seed < 0 ? seed_resolved : (uint64_t)sample_seed;
+            sa3::Pipeline::SampledCond drawn = pipe.sample_cond(sample, keep_models);
+            if (sample.sampler == "cross") for (int k : drawn.sources) printf("  from: %s\n", sample.prompts[k].c_str());
+            params.cond_in = std::move(drawn.cond);
+        }
         for (size_t k = 0; k < lane_cond_p.size(); ++k) params.lora_lanes[k].cond_in = read_cond(lane_cond_p[k]);
         sa3::GenResult r = pipe.generate(params);
         if (cond_out_p) write_cond(r.cond);
