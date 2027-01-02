@@ -116,6 +116,19 @@ sa3-generate --model medium --duration 30 --latent-in z.npy --regenerate 80:160 
 `--regenerate`, `--hold-depth` and `--sigmas` work as the server's
 [`regenerate`, `hold_depth` and `sigmas`](SERVER.md#starting-from-a-latent-latent_in).
 
+## Saved conditioning
+
+`--cond-out FILE.npy` saves the text conditioning a render used (256 x 768), and `--cond-in` renders from such a file
+in place of `--prompt`. `--encode-prompt` makes one without rendering. `--lane-cond-in` gives one to the preceding
+`--lane`, which may have no adapter, so this moves from one saved file to another over 20 seconds:
+
+```bash
+sa3-generate --model medium --encode-prompt "warm piano" --cond-out piano.npy
+sa3-generate --model medium --duration 20 --cond-in piano.npy --lane "" --lane-cond-in pads.npy --lane-envelope 0:0,20:1 --out out.wav
+```
+
+See [saved conditioning](SERVER.md#saved-conditioning-cond_out-cond_in) for what the file holds.
+
 ## Transform and continue
 
 Transform an existing WAV, keeping its length:

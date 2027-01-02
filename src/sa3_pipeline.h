@@ -781,6 +781,9 @@ inline constexpr uint32_t kDefaultRngCudaBlocks = 288;
 // One generation request. Defaults reproduce the CLI's text2music defaults.
 struct GenParams {
     std::string prompt;
+    // Text conditioning in place of a prompt's, [text_tokens()][text_dim()], as encode_prompt() gives it.
+    // The duration is still conditioned on as usual. Needs an empty `prompt`.
+    std::vector<float> cond_in;
     int      frames = 128;             // output length in latent frames (EVEN for SAME-S); 128 ~= 12 s
     int      steps  = 8;
     uint64_t seed   = 0;
@@ -833,6 +836,7 @@ struct GenParams {
         std::vector<LoraSpec> loras;                       // DiT adapters
         std::vector<std::pair<float, float>> envelope;      // (seconds, amount) breakpoints
         std::string prompt;
+        std::vector<float> cond_in;                         // in place of `prompt`, as GenParams::cond_in
     };
     std::vector<LoraLane> lora_lanes;
     // Lane isolation (lanes only, experimental): while the step's sigma is above
@@ -1019,6 +1023,7 @@ struct GenResult {
     // what stable_audio_3 hands to latents_sink.
     std::vector<float> latent;
     int latent_channels = 0;
+    std::vector<float> cond;           // the text conditioning used, in the layout of GenParams::cond_in
 };
 
 // Options for the autoencoder used on its own (Pipeline::decode / encode). Tiling applies to SAME-L only.
@@ -1058,6 +1063,11 @@ public:
     std::vector<float> encode(const std::vector<float>& planar, int ch, int n, int sample_rate, const CodecOpts& opts, int& T);
     int latent_channels() const { return sc_.latent; }
 
+    // A prompt's text conditioning, [text_tokens()][text_dim()], for GenParams::cond_in. Uses the text encoder alone.
+    std::vector<float> encode_prompt(const std::string& prompt, bool keep_models);
+    int text_tokens() const { return text_tokens_; }
+    int text_dim() const { return tc_.dim; }
+
     // Cheap accessors a server/health-check wants.
     const SameConfig& same_config() const { return sc_; }
     const DitConfig&  dit_config()  const { return dc_; }
@@ -1095,6 +1105,9 @@ private:
         const std::function<void(const Progress&)>& on_progress;
         const std::function<void()>& release;       // frees what a failed or cancelled request must free
     };
+    std::vector<float> encode_text(const std::string& prompt, const std::vector<float>& pad,
+                                   const std::function<void()>& release);
+    const GgufModel& conditioner();
     int same_flash_mode() const;
     std::vector<float> encode_frames(const float* planar, int stride, int enc_T, int chunk, int overlap, const CodecHooks& hooks);
     std::vector<float> decode_frames(const float* z, int T, int chunk, int overlap, const CodecHooks& hooks, int& n_ch, int& n_samp);
@@ -1136,6 +1149,7 @@ private:
     std::vector<std::pair<std::string,float>> ae_loras_;    // what this request asked for
     std::vector<std::pair<std::string,float>> ae_applied_;  // what is baked into the live AE_
     T5GemmaConfig tc_{};
+    int           text_tokens_ = 0;    // prompt positions the DiT sees; a longer prompt is cut
     DitConfig     dc_{};
     std::string   dit_objective_ = "rf_denoiser";
     SameConfig    sc_{};
@@ -1154,6 +1168,7 @@ inline void Pipeline::load(const ModelPaths& paths, int cpu_threads, const char*
     // The old code loaded ALL 4 models simultaneously (~5.8 GB), OOMing on small cards.
     TE_  = load_gguf(paths_.t5.c_str(),   backend_);
     tc_  = T5GemmaConfig::from(TE_);
+    text_tokens_ = (int)TE_.u32("t5g.max_length");
     TE_.free();
 
     DIT_ = load_gguf(paths_.dit.c_str(),  backend_);
@@ -1188,7 +1203,7 @@ inline Pipeline& Pipeline::operator=(Pipeline&& o) noexcept {
         loaded_ = o.loaded_; nets_resident_ = o.nets_resident_;
         paths_ = std::move(o.paths_); backend_ = o.backend_;
         tok_ = std::move(o.tok_); TE_ = std::move(o.TE_); DIT_ = std::move(o.DIT_); AE_ = std::move(o.AE_);
-        CD_ = std::move(o.CD_); tc_ = o.tc_; dc_ = o.dc_; dit_objective_ = std::move(o.dit_objective_); sc_ = o.sc_;
+        CD_ = std::move(o.CD_); tc_ = o.tc_; text_tokens_ = o.text_tokens_; dc_ = o.dc_; dit_objective_ = std::move(o.dit_objective_); sc_ = o.sc_;
         // adapter state: FunctionalLora is raw handles, so the source is reset rather than freed
         free_dit_passes(); dit_functional_.free();
         dit_loras_ = std::move(o.dit_loras_); dit_merged_ = o.dit_merged_;
@@ -1581,6 +1596,74 @@ inline std::vector<float> Pipeline::encode(const std::vector<float>& planar, int
     return z;
 }
 
+// T5Gemma states of a prompt, [text_tokens_][tc_.dim], with `pad` in every position past its end.
+// Loads the text encoder if needed; release() runs before a backend failure is thrown.
+inline std::vector<float> Pipeline::encode_text(const std::string& prompt, const std::vector<float>& pad,
+                                                const std::function<void()>& release) {
+    const bool prof = profile_enabled();
+    const int max_len = text_tokens_, dim = tc_.dim;
+    if (!TE_.ctx) TE_ = load_gguf(paths_.t5.c_str(), backend_);
+    std::vector<int32_t> ids = tok_.encode(prompt);
+    const int n_tokens = std::min((int)ids.size(), max_len);
+    ids.resize(max_len, tok_.pad_id);
+
+    std::vector<float> hidden((size_t)dim*max_len);
+    const double t_t5_total = wall_time_s();
+    double tp = wall_time_s();
+    ggml_init_params ip = { (size_t)256*1024*1024, nullptr, true };
+    ggml_context* ctx = ggml_init(ip);
+    ggml_tensor* ids_t  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, max_len);
+    ggml_tensor* pos_t  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, max_len);
+    ggml_tensor* mask_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, max_len, max_len);
+    for (ggml_tensor* t : {ids_t, pos_t, mask_t}) ggml_set_input(t);
+    ggml_tensor* h = ggml_cont(ctx, sa3::t5gemma_encode(ctx, TE_, ids_t, pos_t, mask_t, tc_));
+    ggml_set_output(h);
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
+    ggml_build_forward_expand(gf, h);
+    profile_log(prof, "t5_build", wall_time_s() - tp);
+    tp = wall_time_s();
+    ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(TE_.backend));
+    ggml_gallocr_alloc_graph(alloc, gf);
+    profile_log(prof, "t5_alloc", wall_time_s() - tp);
+    tp = wall_time_s();
+    ggml_backend_tensor_set(ids_t, ids.data(), 0, max_len*sizeof(int32_t));
+    set_positions(pos_t, max_len);
+    std::vector<float> mb((size_t)max_len*max_len);
+    for (int q = 0; q < max_len; q++) for (int k = 0; k < max_len; k++)
+        mb[(size_t)q*max_len+k] = k < n_tokens ? 0.0f : -INFINITY;
+    ggml_backend_tensor_set(mask_t, mb.data(), 0, mb.size()*sizeof(float));
+    profile_log(prof, "t5_upload", wall_time_s() - tp);
+    tp = wall_time_s();
+    std::string backend_error;
+    const bool ok = graph_compute_checked(TE_.backend, gf, "T5 encode", backend_error);
+    profile_log(prof, "t5_compute", wall_time_s() - tp);
+    tp = wall_time_s();
+    if (ok) ggml_backend_tensor_get(h, hidden.data(), 0, hidden.size()*sizeof(float));
+    profile_log(prof, "t5_download", wall_time_s() - tp);
+    ggml_gallocr_free(alloc); ggml_free(ctx);
+    profile_log(prof, "t5_total", wall_time_s() - t_t5_total);
+    if (!ok) { release(); throw std::runtime_error(backend_error); }
+    for (int p = n_tokens; p < max_len; p++) std::copy(pad.begin(), pad.end(), hidden.begin() + (size_t)p*dim);
+    return hidden;
+}
+
+// The model holding the conditioner weights, loaded: the per-variant sidecar, or the text encoder itself.
+inline const GgufModel& Pipeline::conditioner() {
+    GgufModel& m = CD_ ? *CD_ : TE_;
+    if (!m.ctx) m = load_gguf(CD_ ? paths_.cond.c_str() : paths_.t5.c_str(), backend_);
+    return m;
+}
+
+inline std::vector<float> Pipeline::encode_prompt(const std::string& prompt, bool keep_models) {
+    if (!loaded_) throw std::runtime_error("encode_prompt: models are not loaded");
+    const std::function<void()> release = [this, keep_models]() {
+        if (!keep_models) { TE_.free(); if (CD_) CD_->free(); }
+    };
+    std::vector<float> cond = encode_text(prompt, tensor_to_host(conditioner(), "te.padding_embedding"), release);
+    release();
+    return cond;
+}
+
 inline GenResult Pipeline::generate(const GenParams& params) {
     const bool prof = profile_enabled();
     throw_if_cancelled(params.should_cancel);
@@ -1595,9 +1678,6 @@ inline GenResult Pipeline::generate(const GenParams& params) {
 
     // aliases so the moved body reads exactly like the original CLI generation code
     GgufModel& TE = TE_; GgufModel& DIT = DIT_; GgufModel& AE = AE_;
-    // CD resolves to CD_ when present, else TE_ — resolved lazily via a lambda so calling
-    // code reads naturally without a null-check. Do NOT call this before TE/TE_ is loaded.
-    auto CD = [&]() -> const GgufModel& { return CD_ ? *CD_ : TE_; };
     const T5GemmaConfig& tc = tc_;
     const DitConfig& dc = dc_;
     const SameConfig& sc = sc_;
@@ -1764,16 +1844,12 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     // above, so only the text2music path needs the clamp.
     if (!has_init && (frames & 1)) frames++;
 
-    // Load TE now — max_len, cond_dim, and conditioning assembly all need it.
-    // Lazily loaded here so a prior keep_models=false call's free() doesn't cost us.
-    if (!TE.ctx) TE = load_gguf(paths_.t5.c_str(), backend_);
-
     // text2music: generate a (frames + duration_padding) canvas so the model isn't forced to "end"
     // the piece in the kept region, then truncate to `frames` at the very end. Duration and
     // --frames requests condition on whole seconds, as training does, and the schedule length
     // follows them; even-aligned eff_frames and padded T size the latent canvas. Transform uses the
     // source plus hidden headroom; inpaint derives its length from init audio.
-    const int max_len = (int)TE.u32("t5g.max_length");
+    const int max_len = text_tokens_;
     const int eff_frames = frames;
     const int samples_per_frame = sc.patch_size * sc.output_seg;
     const sa3::Text2MusicDuration text_length =
@@ -1838,78 +1914,36 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     if (inpaint && (!has_init || dc.local_dim <= 0))
         throw std::runtime_error("inpaint needs init audio + a DiT with local-cond weights (dit.local_dim>0)");
 
-    // ---------- tokenize + T5Gemma encode (positive, and negative for CFG) ----------
-    auto tokenize = [&](const std::string& p, std::vector<int32_t>& ids, std::vector<int32_t>& attn) {
-        std::vector<int32_t> e = tok_.encode(p);
-        const int l = std::min((int)e.size(), max_len);
-        ids.assign(max_len, tok_.pad_id); attn.assign(max_len, 0);
-        for (int i = 0; i < l; i++) { ids[i] = e[i]; attn[i] = 1; }
-        return l;
+    auto check_cond = [&](const std::string& text, const std::vector<float>& cond) {
+        if (cond.empty()) return;
+        if (!text.empty()) throw std::invalid_argument("prompt and cond_in both set the conditioning; give one");
+        if (cond.size() != (size_t)cond_dim*max_len)
+            throw std::invalid_argument("cond_in must hold " + std::to_string(max_len) + " x " + std::to_string(cond_dim) + " values");
     };
-    std::vector<int32_t> ids, attn;
-    const int L = tokenize(prompt, ids, attn);
-    printf("prompt: \"%s\"  (%d tokens, ~%.2fs)\n", prompt.c_str(), L, conditioned_secs);
+    check_cond(prompt, params.cond_in);
+    for (const auto& ln : params.lora_lanes) check_cond(ln.prompt, ln.cond_in);
+    if (params.cond_in.empty())
+        printf("prompt: \"%s\"  (%d tokens, ~%.2fs)\n", prompt.c_str(),
+               (int)std::min(tok_.encode(prompt).size(), (size_t)max_len), conditioned_secs);
+    else
+        printf("conditioning given in place of a prompt (~%.2fs)\n", conditioned_secs);
     if (pad_frames) printf("  + %.2fs schedule headroom (canvas T=%d, truncated back to %d)\n",
                            (float)pad_frames * (sc.patch_size * sc.output_seg) / 44100.0f, T, eff_frames);
     throw_if_cancelled(params.should_cancel);
 
-    // Encode one prompt's token ids -> T5Gemma hidden [cond_dim*max_len].
-    auto t5_encode = [&](const std::vector<int32_t>& ids_v, const std::vector<int32_t>& attn_v) {
-        std::vector<float> hidden((size_t)cond_dim*max_len);
-        const double t_t5_total = wall_time_s();
-        double tp = wall_time_s();
-        ggml_init_params ip = { (size_t)256*1024*1024, nullptr, true };
-        ggml_context* ctx = ggml_init(ip);
-        ggml_tensor* ids_t  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, max_len);
-        ggml_tensor* pos_t  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, max_len);
-        ggml_tensor* mask_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, max_len, max_len);
-        for (ggml_tensor* t : {ids_t, pos_t, mask_t}) ggml_set_input(t);
-        ggml_tensor* h = ggml_cont(ctx, sa3::t5gemma_encode(ctx, TE, ids_t, pos_t, mask_t, tc));
-        ggml_set_output(h);
-        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8192, false);
-        ggml_build_forward_expand(gf, h);
-        profile_log(prof, "t5_build", wall_time_s() - tp);
-        tp = wall_time_s();
-        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(TE.backend));
-        ggml_gallocr_alloc_graph(alloc, gf);
-        profile_log(prof, "t5_alloc", wall_time_s() - tp);
-        tp = wall_time_s();
-        ggml_backend_tensor_set(ids_t, ids_v.data(), 0, max_len*sizeof(int32_t));
-        std::vector<int32_t> pos(max_len); for (int i = 0; i < max_len; i++) pos[i] = i;
-        ggml_backend_tensor_set(pos_t, pos.data(), 0, max_len*sizeof(int32_t));
-        std::vector<float> mb((size_t)max_len*max_len);
-        for (int q = 0; q < max_len; q++) for (int k = 0; k < max_len; k++)
-            mb[(size_t)q*max_len+k] = attn_v[k] ? 0.0f : -INFINITY;
-        ggml_backend_tensor_set(mask_t, mb.data(), 0, mb.size()*sizeof(float));
-        profile_log(prof, "t5_upload", wall_time_s() - tp);
-        tp = wall_time_s();
-        const bool t5_ok = compute_checked(TE.backend, gf, "T5 encode");
-        profile_log(prof, "t5_compute", wall_time_s() - tp);
-        if (!t5_ok) { ggml_gallocr_free(alloc); ggml_free(ctx); throw_backend_failure(); }
-        tp = wall_time_s();
-        ggml_backend_tensor_get(h, hidden.data(), 0, hidden.size()*sizeof(float));
-        profile_log(prof, "t5_download", wall_time_s() - tp);
-        ggml_gallocr_free(alloc); ggml_free(ctx);
-        profile_log(prof, "t5_total", wall_time_s() - t_t5_total);
-        return hidden;
-    };
-
-    // ---------- load CD (if separate) for conditioning ----------
-    if (!paths_.cond.empty() && (!CD_ || !CD_->ctx))
-        CD_ = std::make_unique<GgufModel>(load_gguf(paths_.cond.c_str(), backend_));
-    throw_if_cancelled(params.should_cancel);
-
-    // ---------- conditioning assembly (host): [T5 hidden (pad-substituted) | secs embed] ----------
+    // ---------- conditioning assembly (host): [text states | secs embed] ----------
     double t0 = wall_time_s();
-    std::vector<float> pad_emb = tensor_to_host(CD(), "te.padding_embedding");
+    const GgufModel& CD = conditioner();
+    throw_if_cancelled(params.should_cancel);
+    const std::vector<float> pad_emb = tensor_to_host(CD, "te.padding_embedding");
     const float secs = conditioned_secs;
-    const float smin = CD().f32("t5g.secs_min"), smax = CD().f32("t5g.secs_max");
-    const int sdim = (int)CD().u32("t5g.secs_dim");
+    const float smin = CD.f32("t5g.secs_min"), smax = CD.f32("t5g.secs_max");
+    const int sdim = (int)CD.u32("t5g.secs_dim");
     float sclamp = secs < smin ? smin : (secs > smax ? smax : secs);
     float snorm = (sclamp - smin) / (smax - smin);
     std::vector<float> ef; expo_features(snorm, ef, sdim, 0.5f, 10000.0f);
-    std::vector<float> sw = tensor_to_host(CD(), "te.secs.weight");
-    std::vector<float> sb = tensor_to_host(CD(), "te.secs.bias");
+    std::vector<float> sw = tensor_to_host(CD, "te.secs.weight");
+    std::vector<float> sb = tensor_to_host(CD, "te.secs.bias");
     {
         // stable_audio_3 adapts the seconds_total conditioner's projection along with the DiT
         // (koan carries a DoRA on it), and that projection is computed here. The request's DiT
@@ -1925,24 +1959,20 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         for (int i = 0; i < sdim; i++) acc += ef[i] * sw[(size_t)d*sdim + i];
         secs_embed[d] = acc;
     }
-    // hidden (pad-substituted) + appended secs token -> cross-attn conditioning [cond_dim*ctx_len].
-    auto assemble_cross = [&](std::vector<float> hidden, const std::vector<int32_t>& attn_v) {
-        for (int p = 0; p < max_len; p++)
-            if (!attn_v[p]) memcpy(&hidden[(size_t)p*cond_dim], pad_emb.data(), cond_dim*sizeof(float));
-        std::vector<float> cb((size_t)cond_dim*ctx_len);
-        memcpy(cb.data(), hidden.data(), (size_t)cond_dim*max_len*sizeof(float));
-        memcpy(&cb[(size_t)cond_dim*max_len], secs_embed.data(), cond_dim*sizeof(float));
-        return cb;
+    // text states + appended secs token -> cross-attn conditioning [cond_dim*ctx_len].
+    auto with_secs = [&](std::vector<float> text) {
+        text.insert(text.end(), secs_embed.begin(), secs_embed.end());
+        return text;
     };
-    std::vector<float> crossb = assemble_cross(t5_encode(ids, attn), attn);
+    std::vector<float> crossb = with_secs(params.cond_in.empty()
+        ? encode_text(prompt, pad_emb, release_all_for_frugal_cancel) : params.cond_in);
     throw_if_cancelled(params.should_cancel);
     // Automation lanes with their own prompt get their own cross-attn conditioning; encoded here
     // because T5 is freed before the DiT loads.
     std::map<std::string, std::vector<float>> lane_crossb;
     for (auto& ln : params.lora_lanes) {
         if (ln.prompt.empty() || ln.prompt == prompt || lane_crossb.count(ln.prompt)) continue;
-        std::vector<int32_t> lids, lattn; tokenize(ln.prompt, lids, lattn);
-        lane_crossb[ln.prompt] = assemble_cross(t5_encode(lids, lattn), lattn);
+        lane_crossb[ln.prompt] = with_secs(encode_text(ln.prompt, pad_emb, release_all_for_frugal_cancel));
         throw_if_cancelled(params.should_cancel);
     }
     std::vector<float>& globb = secs_embed;
@@ -1950,13 +1980,11 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     std::vector<float> uncond_crossb;
     if (do_cfg) {
         if (!negative_prompt.empty()) {
-            std::vector<int32_t> nids, nattn; tokenize(negative_prompt, nids, nattn);
-            uncond_crossb = assemble_cross(t5_encode(nids, nattn), nattn);
             // stable_audio_3's CFG branch replaces the negative prompt's masked (padding) tokens
             // with the null embedding: torch.where(negative_cross_attn_mask, negative, 0). The
             // conditioned branch keeps the padding embedding (its mask is disabled), so only here.
-            for (int p = 0; p < max_len; p++)
-                if (!nattn[p]) memset(&uncond_crossb[(size_t)p*cond_dim], 0, cond_dim*sizeof(float));
+            uncond_crossb = with_secs(encode_text(negative_prompt, std::vector<float>(cond_dim, 0.0f),
+                                                  release_all_for_frugal_cancel));
             throw_if_cancelled(params.should_cancel);
         } else {
             uncond_crossb.assign((size_t)cond_dim*ctx_len, 0.0f);
@@ -2005,17 +2033,17 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         lane_peak.push_back(peak);
     }
     // Lanes that can never differ from the base pass are dropped up front: an all-zero curve, or
-    // no adapters and no prompt of its own. A lane with only its own prompt automates the prompt.
+    // no adapters and no conditioning of its own. A lane with only its own prompt automates the prompt.
     for (size_t k = lanes.size(); k-- > 0; )
         if (lane_peak[k] <= 0.0f ||
-            (lanes[k].loras.empty() && (lanes[k].prompt.empty() || lanes[k].prompt == prompt))) {
+            (lanes[k].loras.empty() && lanes[k].cond_in.empty() && (lanes[k].prompt.empty() || lanes[k].prompt == prompt))) {
             lanes.erase(lanes.begin() + k); lane_peak.erase(lane_peak.begin() + k);
         }
     // Layer mode is the one-pass alternative and only exists for a single lane on the request's
     // prompt with nothing shared: it folds the lane into the ordinary chain and scales it per token.
     const bool layer_mode = !lanes.empty() && params.lora_envelope_mode == "layer";
-    if (layer_mode && (lanes.size() != 1 || !lanes[0].prompt.empty() || !dit_loras_want.empty()))
-        throw std::runtime_error("lora envelope: layer mode takes one lane, no lane prompt and no shared DiT adapters");
+    if (layer_mode && (lanes.size() != 1 || !lanes[0].prompt.empty() || !lanes[0].cond_in.empty() || !dit_loras_want.empty()))
+        throw std::runtime_error("lora envelope: layer mode takes one lane, no lane conditioning and no shared DiT adapters");
     const bool use_env = layer_mode;
     const float env_peak = layer_mode ? lane_peak[0] : 0.0f;
     if (layer_mode) {
@@ -2340,12 +2368,12 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         ggml_backend_tensor_set(denv.eS, envS.data(), 0, envS.size()*sizeof(float));
         ggml_backend_tensor_set(denv.eT, envT.data(), 0, envT.size()*sizeof(float));
     };
-    // lanes: per lane an envelope input and, when the lane has its own prompt, a cross-attn input
+    // lanes: per lane an envelope input and, when the lane has its own conditioning, a cross-attn input
     struct LaneIn {
         std::vector<float> eb, eb_avg;   // per-frame amount; the same, flat at its mean
         ggml_tensor* e = nullptr;
         ggml_tensor* cross = nullptr;
-        const std::vector<float>* crossb = nullptr;
+        std::vector<float> crossb;
     };
     std::vector<LaneIn> lane_in;
     ggml_tensor* iso_mask = nullptr;                 // [S, S] F16 lane isolation bias (see GenParams)
@@ -2361,7 +2389,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
             const auto& eb = averaged ? li.eb_avg : li.eb;
             ggml_backend_tensor_set(li.e, eb.data(), 0, eb.size()*sizeof(float));
             if (!li.cross) continue;
-            const std::vector<float>& cb = uncond ? uncond_crossb : *li.crossb;
+            const std::vector<float>& cb = uncond ? uncond_crossb : li.crossb;
             ggml_backend_tensor_set(li.cross, cb.data(), 0, cb.size()*sizeof(float));
         }
     };
@@ -2413,8 +2441,9 @@ inline GenResult Pipeline::generate(const GenParams& params) {
                 LaneIn& li = lane_in[k];
                 li.e = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, 1, T);
                 ggml_set_input(li.e);
-                if (!lanes[k].prompt.empty() && lanes[k].prompt != prompt) {
-                    li.crossb = &lane_crossb.at(lanes[k].prompt);
+                if (!lanes[k].cond_in.empty()) li.crossb = with_secs(lanes[k].cond_in);
+                else if (!lanes[k].prompt.empty() && lanes[k].prompt != prompt) li.crossb = lane_crossb.at(lanes[k].prompt);
+                if (!li.crossb.empty()) {
                     li.cross = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, cond_dim, ctx_len);
                     ggml_set_input(li.cross);
                 }
@@ -2562,6 +2591,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
         r.sampler = sampler;
         r.latent = std::move(host_x);
         r.latent_channels = dc.io;
+        r.cond.assign(crossb.begin(), crossb.end() - cond_dim);
         r.loudness = make_loudness_meta(params.loudness);
         if (params.on_progress) params.on_progress({"done", steps, steps, 1.0f});
         return r;
@@ -2631,6 +2661,7 @@ inline GenResult Pipeline::generate(const GenParams& params) {
     r.sampler = sampler;
     r.latent = std::move(sampled_latent);
     r.latent_channels = dc.io;
+    r.cond.assign(crossb.begin(), crossb.end() - cond_dim);
     return r;
 }
 

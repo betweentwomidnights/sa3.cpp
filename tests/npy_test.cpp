@@ -83,6 +83,18 @@ int main() {
     CHECK(!fs::exists(dir / "nan.npy"));
     CHECK(!fs::exists(dir / "nan.npy.part"));
 
+    // conditioning: (tokens, dim), row by row whatever the order in the file
+    const std::vector<float> cond = {1, 2, 3,  4, 5, 6};
+    sa3::npy::write_cond(dir / "cond.npy", cond.data(), 2, 3);
+    CHECK(sa3::npy::read_cond(dir / "cond.npy", 2, 3) == cond);
+    const float by_column[6] = {1, 4,  2, 5,  3, 6};
+    write_raw(dir / "condf.npy", "<f4", true, "(2, 3)", by_column, sizeof by_column);
+    CHECK(sa3::npy::read_cond(dir / "condf.npy", 2, 3) == cond);
+    CHECK_THROWS(sa3::npy::read_cond(dir / "cond.npy", 3, 2));             // transposed
+    const float inf_cond[2] = {1, std::numeric_limits<float>::infinity()};
+    write_raw(dir / "condi.npy", "<f4", false, "(1, 2)", inf_cond, sizeof inf_cond);
+    CHECK_THROWS(sa3::npy::read_cond(dir / "condi.npy", 1, 2));
+
     // planar audio round trip
     const std::vector<float> a = {0.1f, 0.2f, 0.3f,  -0.1f, -0.2f, -0.3f};
     sa3::npy::write_planar(dir / "a.npy", a.data(), 2, 3);

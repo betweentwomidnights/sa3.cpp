@@ -69,6 +69,11 @@ int main(int argc, char** argv) {
     const char* latent_out_p = nullptr;   // --latent-out: the sampled latent as .npy (256, frames)
     const char* audio_out_p = nullptr;    // --audio-out: the audio as float .npy (2, samples)
     const char* latent_in_p = nullptr;    // --latent-in: a latent .npy to start from
+    const char* cond_out_p = nullptr;     // --cond-out: the text conditioning as .npy (256, 768)
+    const char* cond_in_p = nullptr;      // --cond-in: such a file in place of a prompt
+    std::vector<const char*> lane_cond_p; // --lane-cond-in, one per lane
+    const char* encode_prompt_p = nullptr;  // --encode-prompt: a prompt to turn into conditioning (no generation)
+    bool prompt_set = false;
     std::vector<std::pair<int, int>> regenerate;   // --regenerate FROM:TO (latent frames)
     std::vector<float> hold_depth, sigmas;         // --hold-depth, --sigmas
     bool decode = true;                   // --no-decode: stop at the latent
@@ -113,7 +118,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--dit")    && i+1 < argc) dit_p = argv[++i];
         else if (!strcmp(argv[i], "--same")   && i+1 < argc) same_p = argv[++i];
         else if (!strcmp(argv[i], "--cond")   && i+1 < argc) cond_p = argv[++i];
-        else if (!strcmp(argv[i], "--prompt") && i+1 < argc) prompt = argv[++i];
+        else if (!strcmp(argv[i], "--prompt") && i+1 < argc) { prompt = argv[++i]; prompt_set = true; }
         else if (!strcmp(argv[i], "--frames") && i+1 < argc) { frames = atoi(argv[++i]); frames_set = true; }
         else if (!strcmp(argv[i], "--duration") && i+1 < argc) { duration_sec = atof(argv[++i]); duration_set = true; }
         else if (!strcmp(argv[i], "--steps")  && i+1 < argc) steps = atoi(argv[++i]);
@@ -125,6 +130,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--latent-out") && i+1 < argc) latent_out_p = argv[++i];
         else if (!strcmp(argv[i], "--audio-out")  && i+1 < argc) audio_out_p = argv[++i];
         else if (!strcmp(argv[i], "--latent-in")  && i+1 < argc) latent_in_p = argv[++i];
+        else if (!strcmp(argv[i], "--cond-out") && i+1 < argc) cond_out_p = argv[++i];
+        else if (!strcmp(argv[i], "--cond-in")  && i+1 < argc) cond_in_p = argv[++i];
+        else if (!strcmp(argv[i], "--encode-prompt") && i+1 < argc) encode_prompt_p = argv[++i];
         else if (!strcmp(argv[i], "--no-decode")) decode = false;
         else if (!strcmp(argv[i], "--regenerate") && i+1 < argc) {
             int from = 0, to = 0, used = 0;
@@ -184,13 +192,15 @@ int main(int argc, char** argv) {
                 at = plus + 1;
             }
             lanes.push_back(std::move(ln));
+            lane_cond_p.push_back(nullptr);
         }
         else if ((!strcmp(argv[i], "--lane-envelope") || !strcmp(argv[i], "--lane-prompt") ||
-                  !strcmp(argv[i], "--lane-strength")) && i+1 < argc) {
+                  !strcmp(argv[i], "--lane-strength") || !strcmp(argv[i], "--lane-cond-in")) && i+1 < argc) {
             if (lanes.empty()) { fprintf(stderr, "%s must follow a --lane\n", argv[i]); return 1; }
             const std::string flag = argv[i], val = argv[++i];
             if (flag == "--lane-envelope") { if (!parse_envelope(val, lanes.back().envelope, "--lane-envelope")) return 1; }
             else if (flag == "--lane-prompt") lanes.back().prompt = val;
+            else if (flag == "--lane-cond-in") lane_cond_p.back() = argv[i];
             else for (auto& ls : lanes.back().loras) ls.strength = (float)atof(val.c_str());
         }
         else if (!strcmp(argv[i], "--lane-layer-filter")) {
@@ -360,13 +370,14 @@ int main(int argc, char** argv) {
                         "                     | --tok <f> --t5 <f> --cond <f> --dit <f> --same <f>)\n"
                         "                     --prompt \"...\" [--lora NAME|PATH [--lora-strength S] [--lora-layer-filter PATTERNS] [--lora-interval MIN,MAX]]...\n"
                         "                     [--lora-envelope SEC:AMT,SEC:AMT... [--lora-envelope-mode velocity|layer]]\n"
-                        "                     [--lane NAME[+NAME...] --lane-envelope SEC:AMT,... [--lane-strength S] [--lane-prompt \"...\"] [--lane-layer-filter INDEX PATTERNS]...]...\n"
+                        "                     [--lane NAME[+NAME...] --lane-envelope SEC:AMT,... [--lane-strength S] [--lane-prompt \"...\" | --lane-cond-in F] [--lane-layer-filter INDEX PATTERNS]...]...\n"
                         "                     [--lane-isolation B [--lane-isolation-until SIGMA]] [--lane-average-until SIGMA] [--duration SEC | --frames N] [--steps N] [--threads N] [--seed S] [--rng mt19937|torch-cuda [--rng-cuda-blocks N]]\n"
                         "                     [--dist-shift LogSNR|Flux|Full|None [--dist-shift-params p1,p2,p3,p4]] [--legacy-schedule] [--duration-padding SEC] [--padding-mask]\n"
                         "                     [--sampler auto|pingpong|euler|dpmpp  default auto: pingpong, or euler on a base model]\n"
                         "                     [--cfg-scale S [--negative-prompt \"...\"] [--cfg-rescale R] [--cfg-interval min,max] [--apg-scale A] [--cfg-norm-threshold T]] [--out song.wav]\n"
                         "                     latents (.npy): [--latent-out F] [--audio-out F] [--no-decode] [--sigmas S0,S1,...,0]\n"
                         "                     [--latent-in F [--init-noise-level L] [--regenerate FROM:TO]... | [--hold-depth D0,D1,...]]\n"
+                        "                     conditioning (.npy): [--cond-out F] [--cond-in F  in place of --prompt] | --encode-prompt \"...\" --cond-out F  text encoder alone\n"
                         "                     autoencoder alone: --decode LATENT --audio-out F | --encode AUDIO --latent-out F\n"
                         "                     continuation splice (with --init + --inpaint-start): [--no-splice] [--mask-overlap SEC] [--splice-xfade SEC] [--no-splice-gain-match]\n");
         return 1;
@@ -427,7 +438,7 @@ int main(int argc, char** argv) {
     if (cond_p) paths.cond = cond_p;
 
     sa3::GenParams params;
-    params.prompt            = prompt;
+    params.prompt            = cond_in_p && !prompt_set ? "" : prompt;
     params.frames            = frames;
     params.target_n_samp     = target_n_samp;
     params.steps             = steps;
@@ -476,6 +487,15 @@ int main(int argc, char** argv) {
     try {
         sa3::Pipeline pipe;
         pipe.load(paths, cpu_threads);
+        auto write_cond = [&](const std::vector<float>& cond) {
+            sa3::npy::write_cond(std::filesystem::u8path(cond_out_p), cond.data(), pipe.text_tokens(), pipe.text_dim());
+        };
+        if (encode_prompt_p) {          // the text encoder alone
+            if (!cond_out_p) throw std::invalid_argument("--encode-prompt needs --cond-out");
+            write_cond(pipe.encode_prompt(encode_prompt_p, false));
+            printf("encoded the prompt -> %s\n", cond_out_p);
+            return 0;
+        }
         if (decode_p || encode_p) {     // the autoencoder alone
             sa3::CodecOpts codec;
             codec.chunk_size = decode_p ? decode_chunk_size : encode_chunk_size;
@@ -503,7 +523,13 @@ int main(int argc, char** argv) {
             int T = 0;
             params.latent_in = sa3::npy::read_latent(std::filesystem::u8path(latent_in_p), pipe.latent_channels(), T);
         }
+        auto read_cond = [&](const char* path) {
+            return path ? sa3::npy::read_cond(std::filesystem::u8path(path), pipe.text_tokens(), pipe.text_dim()) : std::vector<float>();
+        };
+        params.cond_in = read_cond(cond_in_p);
+        for (size_t k = 0; k < lane_cond_p.size(); ++k) params.lora_lanes[k].cond_in = read_cond(lane_cond_p[k]);
         sa3::GenResult r = pipe.generate(params);
+        if (cond_out_p) write_cond(r.cond);
         double tp = sa3::wall_time_s();
         if (decode) sa3::write_wav_planar(wav_p, r.samples.data(), r.n_samp, r.n_ch, r.sample_rate);
         if (latent_out_p)
