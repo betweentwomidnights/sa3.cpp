@@ -33,6 +33,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sa3-http-contract-") as directory:
         adapter = Path(directory) / "adapter.gguf"
         adapter.touch()
+        (Path(directory) / "prompts").mkdir()
+        (Path(directory) / "prompts" / "mine.json").write_text('{"dice": {"drums": ["a", "b"], "keys": ["c"]}}')
         env = os.environ.copy()
         # Model lookup must not inherit a developer's real model paths or .env.
         env["SA3_DEVICE"] = "cpu"
@@ -64,6 +66,7 @@ def main():
             assert health["capabilities"]["lora_layer_filter"] is True
             assert health["capabilities"]["lora_interval"] is True
             assert health["capabilities"]["cond_files"] is True
+            assert health["capabilities"]["cond_sample"] is True
             assert health["loaded"] is False and health["loading"] is False and health["error"] is None
             status, ready = request(port, "/ready")
             assert status == 503 and ready["ready"] is False and ready["error"] is None
@@ -123,6 +126,22 @@ def main():
                     ({"lora_lanes": [{"envelope": [[0, -0.5]]}]}, "[0, 100]"),
                     ({"lora_lanes": [{"envelope": [[0, 500]]}]}, "[0, 100]"),
                     ({"lora_lanes": [{"envelope": [[0]]}]}, "[seconds, amount]"),
+                    ({"cond_sample": "cross"}, "must be an object"),
+                    ({"cond_sample": {}}, "pool is empty"),
+                    ({"cond_sample": {"prompts": ["a", 3]}}, "array of strings"),
+                    ({"cond_sample": {"prompts": ["a", " "]}}, "empty prompt"),
+                    ({"cond_sample": {"pool": "nobody"}}, "no prompt pool named nobody"),
+                    ({"cond_sample": {"pool": "../prompts/mine"}}, "no prompt pool"),
+                    ({"cond_sample": {"pool": "mine", "bucket": "vocals"}}, "pool is empty"),
+                    ({"cond_sample": {"pool": "mine", "sampler": "pca"}}, "cross or bag"),
+                    ({"cond_sample": {"pool": "mine", "sources": 4}}, "sources"),
+                    ({"cond_sample": {"pool": "mine", "tokens": 257}}, "1 to 256"),
+                    ({"cond_sample": {"pool": "mine", "tokens": 1, "sources": 2}}, "at least sources"),
+                    ({"cond_sample": {"pool": "mine", "tokens": 0}}, "tokens"),
+                    ({"cond_sample": {"pool": "mine", "temperature": 2}}, "bag sampler"),
+                    ({"cond_sample": {"pool": "mine", "seed": "x"}}, "seed"),
+                    ({"cond_sample": {"pool": "mine"}, "prompt": "drums"}, "takes the place of prompt"),
+                    ({"cond_sample": {"pool": "mine"}, "cond_in": "adapter.gguf"}, "takes the place of prompt"),
                     ({"lora_lanes": [{"envelope": []}]}, "needs an envelope"),
                     ({"lora_lanes": [{"envelope": [[0, 1]]}] * 9}, "at most 8 lanes"),
                     ({"lora_lanes": [{"envelope": [[t, 1] for t in range(257)]}]}, "at most 256"),
@@ -157,7 +176,9 @@ def main():
                 assert status == 400 and "overwrite" in body["error"], (path, status, body)
 
             for payload, message in (({}, "prompt"), ({"prompt": "x"}, "cond_out is required"),
-                                     ({"prompt": "x", "cond_out": "../c.npy"}, "file names"), ([], "prompt")):
+                                     ({"prompt": "x", "cond_out": "../c.npy"}, "file names"), ([], "prompt"),
+                                     ({"prompt": "x", "cond_sample": {"pool": "mine"}}, "not both"),
+                                     ({"cond_sample": {"pool": "mine"}}, "cond_out is required")):
                 status, body = request(port, "/encode_prompt", payload)
                 assert status == 400 and message in body["error"], (payload, status, body)
 

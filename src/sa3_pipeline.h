@@ -34,6 +34,7 @@
 #include "lora.h"
 #include "rng.h"
 #include "sampling.h"
+#include "cond_sample.h"
 #include "audio_post.h"
 
 #include <algorithm>
@@ -1065,6 +1066,10 @@ public:
 
     // A prompt's text conditioning, [text_tokens()][text_dim()], for GenParams::cond_in. Uses the text encoder alone.
     std::vector<float> encode_prompt(const std::string& prompt, bool keep_models);
+    // Conditioning sampled from a pool of prompts (cond_sample.h), in the same layout. The pool's text states are
+    // kept until another pool is used, so sampling it again needs no text encoder.
+    struct SampledCond { std::vector<float> cond; int tokens = 0; std::vector<int> sources; };
+    SampledCond sample_cond(const CondSample& s, bool keep_models);
     int text_tokens() const { return text_tokens_; }
     int text_dim() const { return tc_.dim; }
 
@@ -1150,6 +1155,7 @@ private:
     std::vector<std::pair<std::string,float>> ae_applied_;  // what is baked into the live AE_
     T5GemmaConfig tc_{};
     int           text_tokens_ = 0;    // prompt positions the DiT sees; a longer prompt is cut
+    std::map<std::string, std::vector<float>> pool_rows_;   // sample_cond: prompt -> [its tokens][tc_.dim]
     DitConfig     dc_{};
     std::string   dit_objective_ = "rf_denoiser";
     SameConfig    sc_{};
@@ -1203,7 +1209,7 @@ inline Pipeline& Pipeline::operator=(Pipeline&& o) noexcept {
         loaded_ = o.loaded_; nets_resident_ = o.nets_resident_;
         paths_ = std::move(o.paths_); backend_ = o.backend_;
         tok_ = std::move(o.tok_); TE_ = std::move(o.TE_); DIT_ = std::move(o.DIT_); AE_ = std::move(o.AE_);
-        CD_ = std::move(o.CD_); tc_ = o.tc_; text_tokens_ = o.text_tokens_; dc_ = o.dc_; dit_objective_ = std::move(o.dit_objective_); sc_ = o.sc_;
+        CD_ = std::move(o.CD_); tc_ = o.tc_; text_tokens_ = o.text_tokens_; pool_rows_ = std::move(o.pool_rows_); dc_ = o.dc_; dit_objective_ = std::move(o.dit_objective_); sc_ = o.sc_;
         // adapter state: FunctionalLora is raw handles, so the source is reset rather than freed
         free_dit_passes(); dit_functional_.free();
         dit_loras_ = std::move(o.dit_loras_); dit_merged_ = o.dit_merged_;
@@ -1662,6 +1668,49 @@ inline std::vector<float> Pipeline::encode_prompt(const std::string& prompt, boo
     std::vector<float> cond = encode_text(prompt, tensor_to_host(conditioner(), "te.padding_embedding"), release);
     release();
     return cond;
+}
+
+inline Pipeline::SampledCond Pipeline::sample_cond(const CondSample& s, bool keep_models) {
+    if (!loaded_) throw std::runtime_error("sample_cond: models are not loaded");
+    if (std::string e = cond_sample_error(s, text_tokens_); !e.empty()) throw std::invalid_argument(e);
+    std::vector<int> lengths;
+    for (const auto& p : s.prompts) {
+        lengths.push_back(std::min((int)tok_.encode(p).size(), text_tokens_));
+        if (!lengths.back()) throw std::invalid_argument("the prompt pool has an empty prompt");
+    }
+    CondPlan plan = plan_cond_sample(s, lengths);
+
+    const size_t dim = (size_t)tc_.dim;
+    const std::function<void()> release = [this, keep_models]() {
+        if (!keep_models) { TE_.free(); if (CD_) CD_->free(); }
+    };
+    const std::vector<float> pad = tensor_to_host(conditioner(), "te.padding_embedding");
+    for (auto it = pool_rows_.begin(); it != pool_rows_.end(); )
+        it = std::count(s.prompts.begin(), s.prompts.end(), it->first) ? std::next(it) : pool_rows_.erase(it);
+    std::vector<const std::vector<float>*> rows;
+    int encoded = 0;
+    for (int i : plan.sources) {
+        auto it = pool_rows_.find(s.prompts[i]);
+        if (it == pool_rows_.end()) {
+            std::vector<float> text = encode_text(s.prompts[i], pad, release);
+            text.resize((size_t)lengths[i] * dim);
+            text.shrink_to_fit();
+            it = pool_rows_.emplace(s.prompts[i], std::move(text)).first;
+            ++encoded;
+        }
+        rows.push_back(&it->second);
+    }
+    release();
+
+    SampledCond out;
+    out.tokens = plan.tokens;
+    out.sources = plan.sources;
+    out.cond = s.sampler == "bag" ? sample_bag(rows, (int)dim, plan.tokens, s.temperature, plan.rng)
+                                  : sample_cross(rows, (int)dim, plan.tokens, plan.rng);
+    while (out.cond.size() < (size_t)text_tokens_ * dim) out.cond.insert(out.cond.end(), pad.begin(), pad.end());
+    printf("sampled %d text tokens (%s) from %zu of %zu prompts, %d newly encoded\n", plan.tokens, s.sampler.c_str(),
+           rows.size(), s.prompts.size(), encoded);
+    return out;
 }
 
 inline GenResult Pipeline::generate(const GenParams& params) {

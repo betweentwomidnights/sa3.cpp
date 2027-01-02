@@ -86,7 +86,7 @@ it binds to `127.0.0.1` by default (local only). The model loads lazily on the f
 | `POST` | `/generate` | JSON request (below) → **`{success, session_id, seed}`** immediately; generation runs in the background |
 | `POST` | `/generate/loop` | same request plus `bpm`/prompt BPM and `bars` for exact-length loop generation |
 | `GET`  | `/poll_status/<session_id>` | `{success, generation_in_progress, progress, step, total_steps, status, queue_status, ...}`; on `status:"completed"` also `audio_data` (base64 wav) + `meta:{seed}` |
-| `POST` | `/encode_prompt` | `{prompt, cond_out}` → a prompt's conditioning as a file, see [`cond_in`](#saved-conditioning-cond_out-cond_in) |
+| `POST` | `/encode_prompt` | `{prompt, cond_out}` → a prompt's conditioning as a file, see [`cond_in`](#saved-conditioning-cond_out-cond_in); also takes [`cond_sample`](#sampled-conditioning-cond_sample) |
 | `POST` | `/tokenize` | `{text}` → `{tokens, max_tokens}`: a prompt's length and how much of it is read |
 | `POST` | `/unload`   | frees the model (full VRAM release) → `{status:"unloaded"}` |
 | `GET`  | `/init-audio` | `{success, files:[{name,path,bytes}], audio_in_dir, max_upload_bytes}` — the init-audio pool |
@@ -242,6 +242,36 @@ but not identical.
 
 `POST /encode_prompt` with `{prompt, cond_out, keep_models=false}` makes the file without rendering. It is polled like
 a render. `capabilities.cond_files` advertises all of this.
+
+## sampled conditioning (`cond_sample`)
+
+Renders without a prompt: `cond_sample` on `/generate` or `/generate/loop` makes new conditioning out of a pool of
+prompts. It takes the place of `prompt` and `cond_in`, and needs no `--work-dir`.
+
+```json
+{"duration": 20, "cond_sample": {"pool": "kev", "sampler": "cross", "seed": 11}}
+```
+
+| field | meaning |
+|---|---|
+| `prompts` | the pool as an array of strings, used as they are. A body over 8 KB needs `Content-Type: application/json` |
+| `pool` | a name from `GET /prompts` (a LoRA's prompts, or `defaults`), or an array of them; added to `prompts` |
+| `bucket` | take only this bucket of `pool`, such as `drums`, or an array of them; default all |
+| `sampler` | `cross` (default) deals the real tokens of a few prompts from the pool into one; `bag` makes new tokens with the mean and spread of every token in the pool |
+| `seed` | the draw, separate from the noise; default the render's `seed`, negative for random |
+| `tokens` | how many to make, 1 to 256; default the length of a random prompt in the pool, so a pool of short tags gives short draws |
+| `sources` | `cross`: how many prompts to draw from; default 3. Each gives at least one token |
+| `temperature` | `bag`: 0 is the pool's mean token, 1 (default) its own spread, more goes further out |
+
+- The poll reply has `cond_sample: {sampler, seed, tokens, sources}`; `sources` are the prompts `cross` used.
+- The same pool, in the same order, and the same fields give the same draw, whatever the render's `seed`.
+- `cond_out` keeps a draw. `POST /encode_prompt` with `{cond_sample, cond_out}` makes the file without rendering, for
+  use in `cond_in` or a lane.
+- `cross` encodes only the prompts it uses. `bag` encodes the whole pool (at most 512 prompts) the first time; the
+  server keeps the result until a request uses another pool.
+
+`capabilities.cond_sample` advertises this. The samplers come from
+[AI_Audio](https://github.com/aiXander/AI_Audio)'s promptless mode; its seeds give other draws.
 
 ## padding mask (`padding_mask`)
 

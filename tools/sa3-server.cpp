@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -136,6 +137,7 @@ struct Job {
     std::string audio_b64;                // base64 wav, filled on completion
     std::string loudness_json;
     std::string splice_json;
+    std::string sample_json;              // what cond_sample drew
     int prefix_latent_tokens = 0, latent_sample_size = 0;
     float conditioning_seconds_total = 0.0f;
     int conditioning_latent_frames = 0;
@@ -155,6 +157,7 @@ struct ForgeJob {
     std::string latent_name, audio_name, cond_name;
     std::filesystem::path cond_in_path;
     std::vector<std::filesystem::path> lane_cond_paths;     // one per lane, empty = none
+    std::optional<sa3::CondSample> sample;                  // conditioning to sample in place of a prompt
     int sample_rate = 44100;            // of the audio given to /encode
 };
 
@@ -167,6 +170,8 @@ bool work_name(yyjson_val* root, const char* key, std::filesystem::path& path, s
     if (!sa3::work_file(g_work_dir, name, path, err)) { err = std::string(key) + ": " + err; return false; }
     return true;
 }
+
+bool parse_cond_sample(yyjson_val* root, uint64_t seed, std::optional<sa3::CondSample>& sample, std::string& err);
 
 // The files a render reads and writes, with the parsed fields that depend on them.
 bool parse_work_files(yyjson_val* root, const sa3::GenParams& params, ForgeJob& forge, std::string& err) {
@@ -196,6 +201,11 @@ bool parse_work_files(yyjson_val* root, const sa3::GenParams& params, ForgeJob& 
     if (!check_input("latent_in", in_name, forge.in_path) || !check_input("cond_in", cond_in, forge.cond_in_path)) return false;
     const char* two_sources = "prompt and cond_in both set the conditioning; give one";
     if (!cond_in.empty() && !params.prompt.empty()) { err = two_sources; return false; }
+    if (!parse_cond_sample(root, params.seed, forge.sample, err)) return false;
+    if (forge.sample && (!cond_in.empty() || !params.prompt.empty())) {
+        err = "cond_sample takes the place of prompt and cond_in; give one";
+        return false;
+    }
     for (size_t k = 0; k < params.lora_lanes.size(); ++k) {
         std::filesystem::path path;
         std::string name;
@@ -232,6 +242,7 @@ std::string json_err(const std::string& msg) { return "{\"error\":\"" + json_esc
 
 constexpr int k_sample_rate = 44100;
 constexpr int k_samples_per_latent_frame = 4096;
+constexpr int k_text_tokens = 256;
 
 bool duration_to_target_samples(double duration, int& target_n_samp) {
     const double samples_d = std::round(duration * (double)k_sample_rate);
@@ -651,50 +662,9 @@ bool read_text_file(const std::filesystem::path& path, std::string& out) {
     return true;
 }
 
-using DiceMap = std::map<std::string, std::vector<std::string>>;
-
-void add_unique_prompt(std::vector<std::string>& prompts, std::set<std::string>& seen, const std::string& prompt) {
-    const std::string cleaned = sa3::strip_prompt_bpm(prompt);
-    if (cleaned.empty()) return;
-    const std::string key = lower_ascii(cleaned);
-    if (!seen.insert(key).second) return;
-    prompts.push_back(cleaned);
-}
-
-bool load_dice_file(const std::filesystem::path& path, DiceMap& dice, int* version = nullptr) {
-    std::string text;
-    if (!read_text_file(path, text)) return false;
-    yyjson_doc* doc = yyjson_read(text.c_str(), text.size(), 0);
-    if (!doc) return false;
-    yyjson_val* root = yyjson_doc_get_root(doc);
-    if (version) {
-        yyjson_val* v = yyjson_obj_get(root, "version");
-        if (v && yyjson_is_int(v)) *version = (int)yyjson_get_int(v);
-    }
-    yyjson_val* dice_obj = yyjson_obj_get(root, "dice");
-    if (!dice_obj || !yyjson_is_obj(dice_obj)) { yyjson_doc_free(doc); return false; }
-
-    yyjson_obj_iter iter;
-    yyjson_obj_iter_init(dice_obj, &iter);
-    yyjson_val* key;
-    while ((key = yyjson_obj_iter_next(&iter))) {
-        yyjson_val* value = yyjson_obj_iter_get_val(key);
-        if (!yyjson_is_str(key) || !yyjson_is_arr(value)) continue;
-        const std::string bucket = yyjson_get_str(key);
-        std::set<std::string> seen;
-        auto& prompts = dice[bucket];
-        for (const auto& existing : prompts) seen.insert(lower_ascii(existing));
-
-        yyjson_val* item;
-        yyjson_arr_iter ai;
-        yyjson_arr_iter_init(value, &ai);
-        while ((item = yyjson_arr_iter_next(&ai))) {
-            if (yyjson_is_str(item)) add_unique_prompt(prompts, seen, yyjson_get_str(item));
-        }
-    }
-    yyjson_doc_free(doc);
-    return true;
-}
+using sa3::DiceMap;
+using sa3::add_unique_prompt;
+using sa3::load_dice_file;
 
 std::vector<std::string> prompt_pool_names(const std::string& prompts_dir) {
     namespace fs = std::filesystem;
@@ -711,6 +681,73 @@ std::vector<std::string> prompt_pool_names(const std::string& prompts_dir) {
     }
     std::sort(out.begin(), out.end());
     return out;
+}
+
+// "cond_sample": {sampler, prompts and/or pool, bucket, seed, tokens, sources, temperature}. `seed` is the default seed.
+bool parse_cond_sample(yyjson_val* root, uint64_t seed, std::optional<sa3::CondSample>& sample, std::string& err) {
+    yyjson_val* v = yyjson_obj_get(root, "cond_sample");
+    if (!v || yyjson_is_null(v)) return true;
+    auto fail = [&err](const std::string& why) { err = "cond_sample: " + why; return false; };
+    if (!yyjson_is_obj(v)) return fail("must be an object");
+    sa3::CondSample s;
+    auto get = [v](const char* key) { yyjson_val* x = yyjson_obj_get(v, key); return yyjson_is_null(x) ? nullptr : x; };
+    // A string, or an array of them.
+    auto strings = [&](const char* key, std::vector<std::string>& out) {
+        yyjson_val* x = get(key);
+        if (yyjson_is_str(x)) out.push_back(yyjson_get_str(x));
+        else if (x && !yyjson_is_arr(x)) return false;
+        size_t i, n; yyjson_val* it;
+        yyjson_arr_foreach(x, i, n, it) {
+            if (!yyjson_is_str(it)) return false;
+            out.push_back(yyjson_get_str(it));
+        }
+        return true;
+    };
+    auto integer = [&](const char* key, int& out) {
+        yyjson_val* x = get(key);
+        if (!x) return true;
+        if (!yyjson_is_uint(x) || yyjson_get_uint(x) < 1 || yyjson_get_uint(x) > 65536) return false;
+        out = (int)yyjson_get_uint(x);
+        return true;
+    };
+
+    if (yyjson_val* x = get("sampler")) {
+        if (!yyjson_is_str(x)) return fail("sampler must be cross or bag");
+        s.sampler = yyjson_get_str(x);
+    }
+    std::vector<std::string> pools, buckets;
+    if (!strings("prompts", s.prompts)) return fail("prompts must be an array of strings");
+    if (!strings("pool", pools)) return fail("pool must be a name from GET /prompts, or an array of them");
+    if (!strings("bucket", buckets)) return fail("bucket must be a name or an array of names");
+    std::set<std::string> seen;
+    for (const auto& p : s.prompts) seen.insert(sa3::prompt_key(p));
+    for (const std::string& pool : pools) {
+        const std::string name = lower_ascii(pool);
+        const std::vector<std::string> known = prompt_pool_names(g_prompts_dir);
+        DiceMap dice;
+        if ((name != "defaults" && !std::count(known.begin(), known.end(), name)) ||
+            !load_dice_file(std::filesystem::path(g_prompts_dir) / (name + ".json"), dice))
+            return fail("no prompt pool named " + pool);
+        for (const auto& kv : dice)
+            if (buckets.empty() || std::count(buckets.begin(), buckets.end(), kv.first))
+                for (const auto& p : kv.second) add_unique_prompt(s.prompts, seen, p);
+    }
+    if (!integer("tokens", s.tokens)) return fail("tokens must be a whole number from 1");
+    if (!integer("sources", s.sources)) return fail("sources must be a whole number from 1");
+    if (yyjson_val* x = get("temperature")) {
+        if (!yyjson_is_num(x)) return fail("temperature must be a number");
+        s.temperature = (float)yyjson_get_num(x);
+    }
+    s.seed = seed;
+    if (yyjson_val* x = get("seed")) {
+        if (!yyjson_is_int(x)) return fail("seed must be an integer");
+        s.seed = yyjson_is_uint(x) ? yyjson_get_uint(x) : sa3::pick_seed(yyjson_get_sint(x));
+    }
+    if (const std::string e = sa3::cond_sample_error(s, k_text_tokens); !e.empty()) return fail(e);
+    for (const auto& p : s.prompts)
+        if (p.find_first_not_of(" \t\r\n") == std::string::npos) return fail("the prompt pool has an empty prompt");
+    sample = std::move(s);
+    return true;
 }
 
 std::vector<std::string> selected_lora_prompt_names(const httplib::Request& req) {
@@ -1567,12 +1604,27 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
         fprintf(stderr, "[sa3-server] job %s model ready\n", sid.c_str());
         fflush(stderr);
         try {
+            std::string sample_json;
+            if (forge.sample) {
+                const sa3::CondSample& s = *forge.sample;
+                sa3::Pipeline::SampledCond drawn = g_pipe->sample_cond(s, params.keep_models);
+                params.cond_in = std::move(drawn.cond);
+                sample_json = "{\"sampler\":\"" + s.sampler + "\",\"seed\":" + std::to_string(s.seed)
+                            + ",\"tokens\":" + std::to_string(drawn.tokens);
+                if (s.sampler == "cross") {
+                    std::vector<std::string> sources;
+                    for (int i : drawn.sources) sources.push_back(s.prompts[i]);
+                    sample_json += ",\"sources\":" + json_string_array(sources);
+                }
+                sample_json += "}";
+            }
             if (forge.kind == ForgeJob::EncodePrompt) {
-                const std::vector<float> cond = g_pipe->encode_prompt(params.prompt, params.keep_models);
+                const std::vector<float> cond = forge.sample ? params.cond_in : g_pipe->encode_prompt(params.prompt, params.keep_models);
                 sa3::npy::write_cond(forge.cond_path, cond.data(), g_pipe->text_tokens(), g_pipe->text_dim());
                 std::lock_guard<std::mutex> jl(jobs_mtx);
                 if (auto it = jobs.find(sid); it != jobs.end()) {
                     it->second.cond_file = forge.cond_name;
+                    it->second.sample_json = std::move(sample_json);
                     it->second.status = "completed"; it->second.progress = 100;
                     it->second.finished = sa3::wall_time_s();
                 }
@@ -1620,7 +1672,7 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
             auto read_cond = [](const std::filesystem::path& path) {
                 return path.empty() ? std::vector<float>() : sa3::npy::read_cond(path, g_pipe->text_tokens(), g_pipe->text_dim());
             };
-            params.cond_in = read_cond(forge.cond_in_path);
+            if (!forge.sample) params.cond_in = read_cond(forge.cond_in_path);
             for (size_t k = 0; k < forge.lane_cond_paths.size(); ++k)
                 params.lora_lanes[k].cond_in = read_cond(forge.lane_cond_paths[k]);
             sa3::GenResult r = g_pipe->generate(params);
@@ -1641,6 +1693,7 @@ std::string queue_generation(sa3::GenParams params, uint64_t seed_resolved, std:
                 it->second.audio_file = forge.audio_name;
                 it->second.latent_file = forge.latent_name;
                 it->second.cond_file = forge.cond_name;
+                it->second.sample_json = std::move(sample_json);
                 it->second.loudness_json = loudness_meta_json(r.loudness);
                 it->second.prefix_latent_tokens = r.prefix_latent_tokens;
                 it->second.latent_sample_size = r.latent_sample_size;
@@ -2422,20 +2475,23 @@ int main(int argc, char** argv) {
     svr.Post("/decode", codec_route(ForgeJob::Decode));
     svr.Post("/encode", codec_route(ForgeJob::Encode));
 
-    // POST /encode_prompt {prompt, cond_out}: the text encoder alone. Queued and polled like a render.
+    // POST /encode_prompt {prompt or cond_sample, cond_out}: the text encoder alone. Queued and polled like a render.
     svr.Post("/encode_prompt", [](const httplib::Request& req, httplib::Response& res) {
         auto fail = [&res](int status, const std::string& why) { res.status = status; res.set_content(json_err(why), "application/json"); };
         std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(yyjson_read(req.body.c_str(), req.body.size(), 0), &yyjson_doc_free);
         yyjson_val* root = doc ? yyjson_doc_get_root(doc.get()) : nullptr;
         yyjson_val* prompt = yyjson_obj_get(root, "prompt");
-        if (!yyjson_is_str(prompt)) return fail(400, "prompt must be a string");
         ForgeJob forge;
         forge.kind = ForgeJob::EncodePrompt;
         std::string err;
+        const uint64_t seed = sa3::pick_seed(-1);
+        if (!parse_cond_sample(root, seed, forge.sample, err)) return fail(400, err);
+        if (forge.sample ? prompt != nullptr : !yyjson_is_str(prompt))
+            return fail(400, forge.sample ? "give prompt or cond_sample, not both" : "prompt must be a string");
         if (!work_name(root, "cond_out", forge.cond_path, forge.cond_name, err)) return fail(400, err);
         if (forge.cond_name.empty()) return fail(400, "cond_out is required");
         sa3::GenParams params;
-        params.prompt = yyjson_get_str(prompt);
+        if (!forge.sample) params.prompt = yyjson_get_str(prompt);
         params.steps = 1;
         params.frames = 0;
         params.keep_models = yyjson_is_true(yyjson_obj_get(root, "keep_models"));
@@ -2534,7 +2590,7 @@ int main(int argc, char** argv) {
         int conditioning_latent_frames = 0;
         std::string sampler;
         uint64_t seed = 0;
-        std::string audio_b64, audio_file, latent_file, cond_file;
+        std::string audio_b64, audio_file, latent_file, cond_file, sample_json;
         std::string loudness_json;
         std::string splice_json;
         std::string error;
@@ -2558,6 +2614,7 @@ int main(int argc, char** argv) {
             audio_file = j.audio_file;
             latent_file = j.latent_file;
             cond_file = j.cond_file;
+            sample_json = j.sample_json;
             loudness_json = j.loudness_json;
             splice_json = j.splice_json;
             prefix_latent_tokens = j.prefix_latent_tokens;
@@ -2597,6 +2654,8 @@ int main(int argc, char** argv) {
             body += ",\"latent_file\":\"" + json_escape(latent_file) + "\"";
         if (status == "completed" && !cond_file.empty())
             body += ",\"cond_file\":\"" + json_escape(cond_file) + "\"";
+        if (status == "completed" && !sample_json.empty())
+            body += ",\"cond_sample\":" + sample_json;
         if (status == "completed")
             body += (audio_file.empty() && !audio_b64.empty() ? ",\"audio_data\":\"" + audio_b64 + "\"" : std::string()) +
                     ",\"meta\":{\"seed\":" + std::to_string(seed) +

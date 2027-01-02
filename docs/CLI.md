@@ -129,6 +129,19 @@ sa3-generate --model medium --duration 20 --cond-in piano.npy --lane "" --lane-c
 
 See [saved conditioning](SERVER.md#saved-conditioning-cond_out-cond_in) for what the file holds.
 
+## Sampled conditioning
+
+`--cond-sample cross|bag` renders without a prompt, from conditioning made out of a pool of prompts. `--pool` adds a
+prompt file to the pool: a dice `.json` like those in `prompts/`, or a text file with one prompt per line.
+
+```bash
+sa3-generate --model medium --lora kev --cond-sample cross --pool prompts/kev.json --sample-seed 11 --out out.wav
+```
+
+`--sample-seed` (default the render's seed), `--sample-tokens`, `--sample-sources` and `--sample-temperature` are the
+fields described under [sampled conditioning](SERVER.md#sampled-conditioning-cond_sample). Add `--cond-out` to keep the
+draw.
+
 ## Transform and continue
 
 Transform an existing WAV, keeping its length:
